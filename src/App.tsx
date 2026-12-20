@@ -58,7 +58,7 @@ import {
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
 
-const VERSION = 'v0.5.0'
+const VERSION = 'v0.5.1'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
@@ -303,7 +303,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [showGutter, setShowGutter] = useState(true)
   const [showCover, setShowCover] = useState(false)
   const [showOverview, setShowOverview] = useState(false)
-  const [overviewMode, setOverviewMode] = useState<'single' | 'spread'>('single')
+  const [overviewMode, setOverviewMode] = useState<'single' | 'spread'>('spread')
   const [snapOn, setSnapOn] = useState(true)
   const [gridOn, setGridOn] = useState(false)
   const [gridSnap, setGridSnap] = useState(false)
@@ -348,6 +348,11 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     saveTimer.current = setTimeout(() => { void saveProject({ ...project, updatedAt: Date.now() }) }, 500)
     return () => { if (saveTimer.current) clearTimeout(saveTimer.current) }
   }, [project])
+
+  // A stored character range is only meaningful while its element is being edited.
+  useEffect(() => {
+    if (textRange && textRange.id !== editingText) setTextRange(null)
+  }, [editingText, textRange])
 
   const snapshot = useCallback(() => {
     undoRef.current.push(JSON.stringify(project))
@@ -1518,11 +1523,11 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
             onClick={() => { pendingImg.current = null; fileRef.current?.click() }}
           ><Icon d={I.image} /></button>
           <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onChange={(e) => { const files = [...(e.target.files ?? [])]; if (files.length) onImageFiles(files); e.target.value = '' }} />
-          <button title="テキストを追加 (T)" className={tool === 'text' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'text'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('text'); addText() }}><Icon d={I.text} /></button>
-          <button title="矩形を追加 (M)" className={tool === 'rect' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'rect'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('rect'); addRect() }}><Icon d={I.rect} /></button>
-          <button title="円を追加 (L)" className={tool === 'ellipse' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'ellipse'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('ellipse'); addEllipse() }}><Icon d={I.ellipse} /></button>
-          <button title="線を追加 (\)" className={tool === 'line' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'line'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('line'); addLine() }}><Icon d={I.line} /></button>
-          <button title="ページ番号を追加 (P)" className={tool === 'pagenum' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'pagenum'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('pagenum'); addPageNum() }}><Icon d={I.pagenum} /></button>
+          <button title="テキストを追加 (T)" className={tool === 'text' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'text'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addText(); setTool('select') }}><Icon d={I.text} /></button>
+          <button title="矩形を追加 (M)" className={tool === 'rect' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'rect'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addRect(); setTool('select') }}><Icon d={I.rect} /></button>
+          <button title="円を追加 (L)" className={tool === 'ellipse' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'ellipse'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addEllipse(); setTool('select') }}><Icon d={I.ellipse} /></button>
+          <button title="線を追加 (\)" className={tool === 'line' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'line'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addLine(); setTool('select') }}><Icon d={I.line} /></button>
+          <button title="ページ番号を追加 (P)" className={tool === 'pagenum' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'pagenum'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addPageNum(); setTool('select') }}><Icon d={I.pagenum} /></button>
           <div className="tools-sep" />
           <button title="元に戻す" onClick={undo} disabled={undoRef.current.length === 0}><Icon d={I.undo} /></button>
           <button title="やり直し" onClick={redo} disabled={redoRef.current.length === 0}><Icon d={I.redo} /></button>
@@ -2501,7 +2506,16 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
                         style={textStyle(el, pxPerMm)}
                         onChange={(e) => onUpdate(el.id, { text: e.target.value })}
                         onSelect={(e) => onTextRange?.(el.id, e.currentTarget.selectionStart ?? 0, e.currentTarget.selectionEnd ?? 0)}
-                        onBlur={() => onEditText(null)}
+                        onBlur={(e) => {
+                          // Moving focus into the editor chrome (control bar / dock /
+                          // tool bar) must not end text editing: per-range tracking
+                          // and other panel inputs are operated while editing, and
+                          // ending the session here made range input fall back to
+                          // whole-element application (v0.5.1 fix).
+                          const rt = e.relatedTarget as HTMLElement | null
+                          if (rt && rt.closest('.control-bar, .dock, .tool-bar, .master-strip')) return
+                          onEditText(null)
+                        }}
                         onPointerDown={(e) => e.stopPropagation()}
                       />
                     ) : (
