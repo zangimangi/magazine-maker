@@ -5,6 +5,9 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   plugins: [react()],
   base: '/magazine-maker/',
-  build: { outDir: 'docs' },
+  // Inline the harfbuzz subsetting wasm as a base64 data URL: the GitHub
+  // snapshot push used for this repo carries UTF-8 text only, so the wasm
+  // must ship inside a JS chunk instead of as a binary asset file.
+  build: { outDir: 'docs', assetsInlineLimit: (filePath: string) => filePath.endsWith('.wasm') },
   test: { environment: 'node', include: ['src/**/*.test.ts'] },
 })

@@ -57,8 +57,10 @@ import {
   type UnitKind,
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
+import { pressSheets, printChecks, trimMarks } from './lib/pdf'
+import type { PdfKind } from './lib/pdfExport'
 
-const VERSION = 'v0.5.2'
+const VERSION = 'v0.6.0'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
@@ -302,6 +304,8 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [showMargin, setShowMargin] = useState(true)
   const [showGutter, setShowGutter] = useState(true)
   const [showCover, setShowCover] = useState(false)
+  const [showPdf, setShowPdf] = useState(false)
+  const [showPrintPreview, setShowPrintPreview] = useState(false)
   const [showOverview, setShowOverview] = useState(false)
   const [overviewMode, setOverviewMode] = useState<'single' | 'spread'>('spread')
   const [snapOn, setSnapOn] = useState(true)
@@ -1491,6 +1495,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           <button className="toggle" onClick={() => setShowOverview(true)}>全体プレビュー</button>
           <button className="toggle" onClick={() => setShowCover(true)}>表紙プレビュー</button>
           <button className="toggle" onClick={() => { void exportWeb() }} disabled={exporting}>{exporting ? '書き出し中…' : 'Web書き出し'}</button>
+          <button className="toggle" onClick={() => setShowPdf(true)}>PDF書き出し</button>
           <span className="version">{VERSION}</span>
         </div>
       </header>
@@ -1845,6 +1850,14 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
       )}
 
       {showCover && <CoverPreview project={project} spine={spine} onClose={() => setShowCover(false)} />}
+      {showPdf && (
+        <PdfDialog
+          project={project}
+          onClose={() => setShowPdf(false)}
+          onPrintPreview={() => { setShowPdf(false); setShowPrintPreview(true) }}
+        />
+      )}
+      {showPrintPreview && <PrintPreview project={project} onClose={() => setShowPrintPreview(false)} />}
       {showOverview && (
         <OverviewPreview
           project={project}
@@ -3160,6 +3173,164 @@ function CoverPreview({ project, spine, onClose }: { project: Project; spine: nu
           {s.widthMm}×{s.heightMm}mm{s.binding === 'perfect' ? ` / 背幅 ${spine}mm` : ' / 中綴じ（背表紙なし）'}
         </p>
         <button className="primary" onClick={onClose}>閉じる</button>
+      </div>
+    </div>
+  )
+}
+
+// ================= PDF export (Phase 4) =================
+const PDF_KINDS: { id: PdfKind; label: string; desc: string }[] = [
+  { id: 'view', label: '閲覧用PDF', desc: '仕上がりサイズで全ページ（表紙〜裏表紙）を1つのPDFにします' },
+  { id: 'press', label: '入稿用PDF', desc: '塗り足し3mm＋日本式トンボ付き。無線綴じは表紙が一体シートになります' },
+  { id: 'home', label: '自宅用PDF', desc: '中綴じは面付け、無線綴じは単ページ順。印刷方法の注意書きページ付き' },
+]
+
+function PdfDialog({ project, onClose, onPrintPreview }: { project: Project; onClose: () => void; onPrintPreview: () => void }) {
+  const s = project.settings
+  const [kind, setKind] = useState<PdfKind>('view')
+  const [cmyk, setCmyk] = useState(false)
+  const [paperPref, setPaperPref] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [doneName, setDoneName] = useState('')
+  const [notes, setNotes] = useState<string[]>([])
+  const [error, setError] = useState('')
+  const checks = useMemo(() => {
+    const masters = project.masters ?? []
+    const resolved = project.pages.map((pg, i) => resolvePageElements(pg, masters, i, project.pages.length))
+    return printChecks(project, resolved)
+  }, [project])
+  const n = project.pages.length
+  const run = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    setDoneName('')
+    setNotes([])
+    try {
+      const { exportPdf } = await import('./lib/pdfExport')
+      const res = await exportPdf(project, kind, { cmyk: kind === 'press' && cmyk, paperPref: paperPref || undefined })
+      setDoneName(res.fileName)
+      setNotes(res.notes)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'PDFの書き出しに失敗しました')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="pdf-box" onClick={(e) => e.stopPropagation()}>
+        <div className="overview-head">
+          <h3>PDF書き出し</h3>
+          <button className="toggle" onClick={onClose}>閉じる</button>
+        </div>
+        <div className="pdf-kinds">
+          {PDF_KINDS.map((k) => (
+            <button key={k.id} className={kind === k.id ? 'pdf-kind on' : 'pdf-kind'} onClick={() => setKind(k.id)}>
+              <span className="pdf-kind-label">{k.label}</span>
+              <span className="pdf-kind-desc">{k.desc}</span>
+            </button>
+          ))}
+        </div>
+        {kind === 'press' && (
+          <label className="pdf-check">
+            <input type="checkbox" checked={cmyk} onChange={(e) => setCmyk(e.target.checked)} />
+            簡易CMYK変換で出力する
+            <span className="pdf-note">写真は近似変換のため色再現は保証されません。文字・図形はCMYK値で出力します（標準はRGB）</span>
+          </label>
+        )}
+        {kind === 'home' && s.binding === 'saddle' && (
+          <label className="pdf-paper">
+            用紙
+            <select value={paperPref} onChange={(e) => setPaperPref(e.target.value)}>
+              <option value="">自動（収まる最小の用紙）</option>
+              <option value="A4">A4 横</option>
+              <option value="A3">A3 横</option>
+            </select>
+          </label>
+        )}
+        <div className="pdf-checks">
+          <h4>印刷チェック</h4>
+          {checks.length === 0
+            ? <p className="muted">問題は見つかりませんでした</p>
+            : (
+              <ul className="check-list">
+                {checks.map((c, i) => (
+                  <li key={i} className={`check-item ${c.kind}`}>
+                    {c.pageIndex !== null ? `${pageLabel(c.pageIndex, n)}：` : ''}{c.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+          <p className="muted">警告があっても書き出しはできます</p>
+        </div>
+        {error && <p className="pdf-error">{error}</p>}
+        {doneName && (
+          <div className="pdf-done">
+            <p>ダウンロードしました：{doneName}</p>
+            {notes.map((t, i) => <p key={i} className="muted">※ {t}</p>)}
+          </div>
+        )}
+        <div className="pdf-actions">
+          <button className="toggle" onClick={onPrintPreview}>印刷プレビュー</button>
+          <button className="primary" onClick={() => { void run() }} disabled={busy}>{busy ? '書き出し中…' : '書き出す'}</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ================= Print preview (press sheets with trim marks) =================
+function PrintPreview({ project, onClose }: { project: Project; onClose: () => void }) {
+  const s = project.settings
+  const masters = project.masters ?? []
+  const n = project.pages.length
+  const sheets = pressSheets(project)
+  const resolved = project.pages.map((pg, i) => resolvePageElements(pg, masters, i, n))
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="overview-box" onClick={(e) => e.stopPropagation()}>
+        <div className="overview-head">
+          <h3>印刷プレビュー（入稿用・トンボ付き）</h3>
+          <button className="toggle" onClick={onClose}>閉じる</button>
+        </div>
+        <p className="muted">赤枠＝塗り足し範囲（仕上がり＋3mm）、青破線＝仕上がり位置。トンボは日本式（二重線・センタートンボ・色玉）です</p>
+        {sheets.map((sheet, si) => {
+          const marks = trimMarks(sheet.wMm, sheet.hMm)
+          const m = marks.marginMm
+          const scale = Math.min(880 / (sheet.wMm + m * 2), 620 / (sheet.hMm + m * 2))
+          return (
+            <div key={si} className="print-sheet-wrap">
+              <div className="print-sheet-label">{sheet.label}（{(sheet.wMm + m * 2).toFixed(1)}×{(sheet.hMm + m * 2).toFixed(1)}mm）</div>
+              <div className="print-sheet" style={{ width: (sheet.wMm + m * 2) * scale, height: (sheet.hMm + m * 2) * scale }}>
+                <div className="print-bleed" style={{ left: (m - BLEED_MM) * scale, top: (m - BLEED_MM) * scale, width: (sheet.wMm + BLEED_MM * 2) * scale, height: (sheet.hMm + BLEED_MM * 2) * scale }} />
+                <div className="print-trim" style={{ left: m * scale, top: m * scale, width: sheet.wMm * scale, height: sheet.hMm * scale }} />
+                {sheet.placements.map((seg, gi) => (
+                  <div
+                    key={gi}
+                    className={seg.pageIndex === null ? 'print-seg spine' : 'print-seg'}
+                    style={{ left: (m + seg.xMm) * scale, top: m * scale, width: seg.wMm * scale, height: sheet.hMm * scale }}
+                  >
+                    {seg.pageIndex === null
+                      ? <span className="print-spine-label">背表紙</span>
+                      : <Thumb elements={resolved[seg.pageIndex]} settings={s} width={seg.wMm * scale} pagenumText={pageNumText(seg.pageIndex, n) ?? ''} />}
+                  </div>
+                ))}
+                <svg className="print-marks" viewBox={`0 0 ${sheet.wMm + m * 2} ${sheet.hMm + m * 2}`} width={(sheet.wMm + m * 2) * scale} height={(sheet.hMm + m * 2) * scale}>
+                  {marks.patches.map((p, i) => (
+                    <rect key={i} x={m + p.x} y={m + p.y} width={p.w} height={p.h} fill={p.color} />
+                  ))}
+                  {marks.segments.map((ln, i) => (
+                    <line key={i} x1={m + ln.x1} y1={m + ln.y1} x2={m + ln.x2} y2={m + ln.y2} stroke="#333" strokeWidth={0.25} />
+                  ))}
+                  {marks.circles.map((c, i) => (
+                    <circle key={i} cx={m + c.x} cy={m + c.y} r={c.r} fill="none" stroke="#333" strokeWidth={0.25} />
+                  ))}
+                </svg>
+              </div>
+            </div>
+          )
+        })}
       </div>
     </div>
   )
