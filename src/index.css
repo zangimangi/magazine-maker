@@ -58,14 +58,14 @@ h3 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
 .ed-body { display: flex; flex: 1; min-height: 0; }
 
 /* control bar (top, contextual) */
-.control-bar { display: flex; align-items: center; gap: 10px; padding: 6px 10px; background: var(--ui-bar); border-bottom: 1px solid var(--ui-border); flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
+.control-bar { display: flex; align-items: center; gap: 8px 10px; padding: 6px 10px; background: var(--ui-bar); border-bottom: 1px solid var(--ui-border); flex-wrap: wrap; }
 .title-input { border: 1px solid transparent; font-size: 14px; font-weight: 600; padding: 6px 6px; min-width: 120px; background: transparent; border-radius: 4px; flex: none; }
 .title-input:hover { border-color: #c8c8c8; }
 .title-input:focus { outline: none; border-color: #a8a8a8; background: #fff; border-radius: 4px; }
 .control-bar > .icon-btn { flex: none; }
-.control-context { flex: 1; display: flex; align-items: center; gap: 14px; flex-wrap: nowrap; min-width: 0; }
-.control-global { display: flex; align-items: center; gap: 8px; margin-left: auto; flex: none; white-space: nowrap; }
-.head-group { display: flex; align-items: center; gap: 4px; flex: none; white-space: nowrap; }
+.control-context { flex: 1; display: flex; align-items: center; gap: 8px 14px; flex-wrap: wrap; min-width: 0; }
+.control-global { display: flex; align-items: center; gap: 6px 8px; margin-left: auto; flex: 0 1 auto; flex-wrap: wrap; white-space: nowrap; }
+.head-group { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; flex-wrap: wrap; white-space: nowrap; }
 .head-group.guides { gap: 12px; font-size: 12px; color: #555; }
 .head-group.guides label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
 .toggle { padding: 5px 10px; font-size: 12px; border-radius: 4px; }
@@ -74,9 +74,9 @@ h3 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
 .master-strip { display: flex; align-items: center; gap: 10px; padding: 5px 12px; background: #d7e3fd; color: #1d4ed8; font-size: 12.5px; border-bottom: 1px solid #b3c8f8; }
 
 /* contextual properties in the control bar */
-.ctx-props { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; }
+.ctx-props { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; flex: 1; min-width: 0; }
 .ctx-type { font-size: 12.5px; font-weight: 600; color: #444; white-space: nowrap; flex: none; }
-.ctx-group { display: flex; align-items: center; gap: 8px; padding-left: 12px; border-left: 1px solid var(--ui-border); flex: none; white-space: nowrap; }
+.ctx-group { display: flex; align-items: center; gap: 8px; row-gap: 8px; padding-left: 12px; border-left: 1px solid var(--ui-border); flex: 0 1 auto; flex-wrap: wrap; white-space: nowrap; min-width: 0; }
 .ctx-field { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #666; white-space: nowrap; flex: none; }
 .ctx-field input[type='number'] { width: 54px; padding: 3px 5px; border: 1px solid #b8b8b8; border-radius: 3px; background: #fff; }
 .ctx-field select { max-width: 132px; padding: 3px 4px; border: 1px solid #b8b8b8; border-radius: 3px; background: #fff; }

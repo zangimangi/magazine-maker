@@ -58,7 +58,7 @@ import {
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
 
-const VERSION = 'v0.5.1'
+const VERSION = 'v0.5.2'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
