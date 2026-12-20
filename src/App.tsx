@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Binding, BindingSide, El, ElType, MasterPage, Orientation, Page, Project, Settings } from './types'
+import type { CropDragMode } from './lib/logic'
 import {
   BLEED_MM,
   CSS_PX_PER_MM,
   DEFAULT_LINE_HEIGHT,
   FONT_OPTIONS,
   GRID_MM,
+  PAGE_TEMPLATES,
   PAPER_PRESETS,
   SIZE_PRESETS,
   addUnit,
+  adjustCrop,
   adjustSpansForTextChange,
+  clampCrop,
   applyOrientation,
   applyTrackingSpan,
   buildViewerHtml,
@@ -35,6 +39,7 @@ import {
   parseUnitValue,
   ptToMm,
   coverPanels,
+  reassignProjectIds,
   resolvePageElements,
   roundToValid,
   rulerTicks,
@@ -57,10 +62,11 @@ import {
   type UnitKind,
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
-import { pressSheets, printChecks, trimMarks } from './lib/pdf'
+import { buildProjectZip, parseProjectZip, projectZipFileName } from './lib/projectZip'
+import { initialCropFromCover, pressSheets, printChecks, trimMarks } from './lib/pdf'
 import type { PdfKind } from './lib/pdfExport'
 
-const VERSION = 'v0.6.1'
+const VERSION = 'v0.7.0'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
@@ -132,6 +138,8 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
   const [paperId, setPaperId] = useState('standard')
   const [pageCount, setPageCount] = useState(16)
   const [confirmDelete, setConfirmDelete] = useState<Project | null>(null)
+  const [zipMsg, setZipMsg] = useState('')
+  const zipFileRef = useRef<HTMLInputElement>(null)
 
   const rule = pageRule(binding)
   useEffect(() => { setPageCount(binding === 'saddle' ? 16 : 24) }, [binding])
@@ -182,6 +190,38 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
     await deleteProject(p.id)
     setConfirmDelete(null)
     await onChanged()
+  }
+
+  /** Write one project out as a ZIP file (project.json + image files). */
+  const exportZip = async (p: Project) => {
+    setZipMsg('')
+    try {
+      const blob = await buildProjectZip(normalizeProject(clone(p)))
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = projectZipFileName(p.name)
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 4000)
+    } catch {
+      setZipMsg('ZIPの書き出しに失敗しました')
+    }
+  }
+
+  /** Import a project ZIP as a NEW project (fresh ids; never overwrites). */
+  const importZip = async (f: File) => {
+    setZipMsg('')
+    try {
+      const parsed = await parseProjectZip(f)
+      const project = reassignProjectIds(normalizeProject(parsed), uid)
+      project.createdAt = Date.now()
+      project.updatedAt = Date.now()
+      await saveProject(project)
+      await onChanged()
+      setZipMsg(`「${project.name}」を読み込みました`)
+    } catch (e) {
+      setZipMsg(e instanceof Error ? `読み込みに失敗しました：${e.message}` : '読み込みに失敗しました')
+    }
   }
 
   return (
@@ -244,7 +284,18 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
         </section>
 
         <section className="list-box">
-          <h2>プロジェクト</h2>
+          <div className="list-head">
+            <h2>プロジェクト</h2>
+            <button className="toggle" onClick={() => zipFileRef.current?.click()}>ZIPから読み込む</button>
+            <input
+              ref={zipFileRef}
+              type="file"
+              accept=".zip,application/zip"
+              hidden
+              onChange={(e) => { const f = e.target.files?.[0]; if (f) void importZip(f); e.target.value = '' }}
+            />
+          </div>
+          {zipMsg && <p className="zip-msg">{zipMsg}</p>}
           {projects === null && <p className="muted">読み込み中…</p>}
           {projects?.length === 0 && <p className="muted">まだありません</p>}
           {projects?.map((p) => (
@@ -253,6 +304,7 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
                 <span className="proj-name">{p.name}</span>
                 <span className="proj-meta">{p.settings.widthMm}×{p.settings.heightMm}mm / {p.pages.length}ページ / {p.settings.binding === 'saddle' ? '中綴じ' : '無線綴じ'}</span>
               </button>
+              <button className="icon-btn zip-btn" title="ZIPで書き出す" onClick={() => { void exportZip(p) }}>ZIP</button>
               <button className="icon-btn" title="複製" onClick={() => duplicate(p)}><Icon d={I.copy} size={16} /></button>
               <button className="icon-btn" title="削除" onClick={() => setConfirmDelete(p)}><Icon d={I.trash} size={16} /></button>
             </div>
@@ -313,6 +365,9 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [gridSnap, setGridSnap] = useState(false)
   const [editingText, setEditingText] = useState<string | null>(null)
   const [maskEditId, setMaskEditId] = useState<string | null>(null)
+  const [cropEditId, setCropEditId] = useState<string | null>(null)
+  const [confirmTemplate, setConfirmTemplate] = useState<string | null>(null)
+  const replaceFileRef = useRef<HTMLInputElement>(null)
   const [tool, setTool] = useState<ToolKind>('select')
   /** Group isolation mode: editing inside one group on one page. */
   const [isoGroup, setIsoGroup] = useState<{ page: number; groupId: string } | null>(null)
@@ -688,6 +743,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
         if (editingText !== null) { setEditingText(null); target.blur?.(); return }
         if (typing) return
         if (isoGroup) { setIsoGroup(null); return }
+        if (cropEditId) { setCropEditId(null); return }
         if (maskEditId) { setMaskEditId(null); return }
         setSel(null); setMsel(null); setSelectedGuide(null); setTool('select')
         return
@@ -752,7 +808,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     window.addEventListener('keydown', onKey)
     window.addEventListener('keyup', onKeyUp)
     return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keyup', onKeyUp) }
-  }, [sel, msel, editingText, maskEditId, selectedGuide, undo, redo, deleteSelected, deleteGuide, editingMaster, selectedEl, selectedMasterEl, snapshot, updateEl, updateMasterEl, fitZoom, isoGroup, selEls, patchPageEls, reorderEls, groupSelection, ungroupSelection, copySelection, pasteClipboard, lockSelection, unlockAll, zoom100])
+  }, [sel, msel, editingText, maskEditId, cropEditId, selectedGuide, undo, redo, deleteSelected, deleteGuide, editingMaster, selectedEl, selectedMasterEl, snapshot, updateEl, updateMasterEl, fitZoom, isoGroup, selEls, patchPageEls, reorderEls, groupSelection, ungroupSelection, copySelection, pasteClipboard, lockSelection, unlockAll, zoom100])
 
   const addEl = (el: El, page = pageIdx) => {
     snapshot()
@@ -1019,11 +1075,13 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     setMsel(null)
     setSel(null)
     setMaskEditId(null)
+    setCropEditId(null)
   }
   const exitMaster = () => {
     setEditingMasterId(null)
     setMsel(null)
     setMaskEditId(null)
+    setCropEditId(null)
   }
 
   // ---- web export ----
@@ -1248,6 +1306,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
       setSel(null)
       setMsel(null)
       setMaskEditId(null)
+      setCropEditId(null)
       setSelectedGuide(null)
       return
     }
@@ -1353,6 +1412,68 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
       if (sel.ids.length === 1) updateEl(sel.page, sel.ids[0], patch)
       else patchPageEls(sel.page, new Map(sel.ids.map((id) => [id, patch])))
     }
+  }
+
+  // ---- image crop (v0.7.0): enter/exit the non-destructive crop mode ----
+  const toggleCropEdit = (el: El | null) => {
+    if (!el || el.type !== 'image' || !el.src) { setCropEditId(null); return }
+    if (cropEditId === el.id) { setCropEditId(null); return }
+    if (!el.crop) {
+      // First entry: seed the crop with the region the cover-fit view is
+      // showing now, so the picture does not jump; the cover pan/zoom
+      // (imgX/imgY/imgScale) is folded into the crop and reset.
+      const natW = el.natW ?? 0
+      const natH = el.natH ?? 0
+      panelChange({ crop: clampCrop(initialCropFromCover(el, natW, natH)), imgX: 0, imgY: 0, imgScale: 1 })
+    }
+    setCropEditId(el.id)
+  }
+
+  // ---- image replace (v0.7.0): swap the picture, keep the frame ----
+  const readImageFile = (f: File): Promise<{ src: string; natW: number; natH: number; fileName: string } | null> =>
+    new Promise((resolve) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const src = String(reader.result)
+        const img = new Image()
+        img.onload = () => resolve({ src, natW: img.naturalWidth, natH: img.naturalHeight, fileName: f.name })
+        img.onerror = () => resolve(null)
+        img.src = src
+      }
+      reader.onerror = () => resolve(null)
+      reader.readAsDataURL(f)
+    })
+
+  const requestReplaceImage = () => {
+    if (panelEl?.type === 'image') replaceFileRef.current?.click()
+  }
+  const onReplaceFile = async (f: File) => {
+    const el = panelEl
+    if (!el || el.type !== 'image') return
+    const data = await readImageFile(f)
+    if (!data) return
+    panelChange({
+      src: data.src, fileName: data.fileName, natW: data.natW, natH: data.natH,
+      baseW: el.w, baseH: el.h, crop: undefined, imgX: 0, imgY: 0, imgScale: 1,
+    })
+    setCropEditId(null)
+  }
+
+  // ---- page templates (v0.7.0): apply to the current page ----
+  const applyTemplate = (templateId: string) => {
+    const tpl = PAGE_TEMPLATES.find((t) => t.id === templateId)
+    if (!tpl || editingMaster) return
+    const els = tpl.build(s.widthMm, s.heightMm, s.marginMm, uid)
+    snapshot()
+    setProject((cur) => {
+      const next = clone(cur)
+      const pg = next.pages[pageIdx]
+      if (!pg) return cur
+      pg.elements = els
+      return next
+    })
+    setSel(null)
+    setConfirmTemplate(null)
   }
 
   // ---- eyedropper (I): pick style / colour from an element and apply to the selection ----
@@ -1528,6 +1649,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
             onClick={() => { pendingImg.current = null; fileRef.current?.click() }}
           ><Icon d={I.image} /></button>
           <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onChange={(e) => { const files = [...(e.target.files ?? [])]; if (files.length) onImageFiles(files); e.target.value = '' }} />
+          <input ref={replaceFileRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void onReplaceFile(f); e.target.value = '' }} />
           <button title="テキストを追加 (T)" className={tool === 'text' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'text'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addText(); setTool('select') }}><Icon d={I.text} /></button>
           <button title="矩形を追加 (M)" className={tool === 'rect' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'rect'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addRect(); setTool('select') }}><Icon d={I.rect} /></button>
           <button title="円を追加 (L)" className={tool === 'ellipse' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'ellipse'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { addEllipse(); setTool('select') }}><Icon d={I.ellipse} /></button>
@@ -1542,7 +1664,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           ref={canvasWrapRef}
           className={spaceDown ? 'canvas-wrap panning' : tool === 'hand' ? 'canvas-wrap hand' : 'canvas-wrap'}
           onPointerDownCapture={onWrapPointerDownCapture}
-          onPointerDown={(e) => { if (e.target === e.currentTarget) { setSel(null); setMsel(null); setMaskEditId(null); setSelectedGuide(null) } }}
+          onPointerDown={(e) => { if (e.target === e.currentTarget) { setSel(null); setMsel(null); setMaskEditId(null); setCropEditId(null); setSelectedGuide(null) } }}
         >
           <div className="canvas-grid">
             <div className="ruler-corner" />
@@ -1599,6 +1721,8 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                   editingText={editingText}
                   pagenumText="#"
                   maskEditId={maskEditId}
+                  cropEditId={cropEditId}
+                  onCropEdit={setCropEditId}
                   extraSnapV={guideLocalTargets(project.guidesV ?? [], 0, s.widthMm)}
                   extraSnapH={guideLocalTargets(project.guidesH ?? [], 0, s.heightMm)}
                   marqueeEnabled={false}
@@ -1641,6 +1765,8 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                       extraElements={extra}
                       pagenumText={pageNumText(pi, project.pages.length) ?? ''}
                       maskEditId={maskEditId}
+                      cropEditId={cropEditId}
+                      onCropEdit={setCropEditId}
                       extraSnapV={guideLocalTargets(project.guidesV ?? [], originMm, s.widthMm)}
                       extraSnapH={guideLocalTargets(project.guidesH ?? [], 0, s.heightMm)}
                       marqueeEnabled={tool === 'select'}
@@ -1707,6 +1833,9 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                 rangeActive={!!(panelEl.type === 'text' && editingText === panelEl.id && textRange && textRange.id === panelEl.id && textRange.end > textRange.start)}
                 maskEditing={!!panelEl && maskEditId === panelEl.id}
                 onToggleMaskEdit={() => setMaskEditId((cur) => (panelEl && cur === panelEl.id ? null : panelEl?.id ?? null))}
+                cropEditing={!!panelEl && cropEditId === panelEl.id}
+                onToggleCropEdit={() => toggleCropEdit(panelEl)}
+                onReplaceImage={requestReplaceImage}
               />
             ) : editingMaster ? (
               <div className="proj-panel">
@@ -1774,6 +1903,39 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
             </DockSection>
           )}
 
+          {!editingMaster && (
+            <DockSection
+              title="テンプレート"
+              collapsed={!!collapsedPanels.templates}
+              onToggle={() => togglePanel('templates')}
+            >
+              <div className="template-panel">
+                <p className="muted">{pageName(pageIdx)}に適用します（写真枠には画像をドロップ、または選択して「画像を差し替え」）</p>
+                <div className="template-list">
+                  {PAGE_TEMPLATES.map((t) => (
+                    <button
+                      key={t.id}
+                      className="template-btn"
+                      onClick={() => {
+                        if (project.pages[pageIdx].elements.length > 0) setConfirmTemplate(t.id)
+                        else applyTemplate(t.id)
+                      }}
+                    >{t.label}</button>
+                  ))}
+                </div>
+                {confirmTemplate && (
+                  <div className="template-confirm">
+                    <p>このページには要素があります。テンプレートで置き換えますか？</p>
+                    <div className="btn-row">
+                      <button className="danger" onClick={() => applyTemplate(confirmTemplate)}>置き換える</button>
+                      <button onClick={() => setConfirmTemplate(null)}>キャンセル</button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </DockSection>
+          )}
+
           <DockSection
             title={editingMaster ? `レイヤー（親ページ：${editingMaster.name}）` : `レイヤー（${pageName(layerPage)}）`}
             collapsed={!!collapsedPanels.layers}
@@ -1831,7 +1993,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
         {warnings.length > 0 && <div className="warnings">{warnings.map((w) => <span key={w}>{w}</span>)}</div>}
         <div className="thumbs">
           {project.pages.map((pg, i) => (
-            <div key={pg.id} className={i === pageIdx ? 'thumb active' : 'thumb'} onClick={() => { setPageIdx(i); setSel(null); setMaskEditId(null) }}>
+            <div key={pg.id} className={i === pageIdx ? 'thumb active' : 'thumb'} onClick={() => { setPageIdx(i); setSel(null); setMaskEditId(null); setCropEditId(null) }}>
               <Thumb elements={resolvePageElements(pg, masters, i, project.pages.length)} settings={s} />
               <span className="thumb-num">{pageLabel(i, project.pages.length)}</span>
               {i === pageIdx && (
@@ -1864,7 +2026,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           mode={overviewMode}
           onModeChange={setOverviewMode}
           current={pageIdx}
-          onJump={(i) => { setPageIdx(i); setSel(null); setMaskEditId(null); setShowOverview(false) }}
+          onJump={(i) => { setPageIdx(i); setSel(null); setMaskEditId(null); setCropEditId(null); setShowOverview(false) }}
           onClose={() => setShowOverview(false)}
         />
       )}
@@ -1886,6 +2048,10 @@ const textStyle = (el: El, pxPerMm: number): React.CSSProperties => ({
   paddingLeft: el.indentLeftMm ? mmToPx(el.indentLeftMm, pxPerMm) : undefined,
   paddingRight: el.indentRightMm ? mmToPx(el.indentRightMm, pxPerMm) : undefined,
   boxSizing: 'border-box',
+  // Vertical writing (v0.7.0): vertical-rl with every character upright
+  // (縦中横方式 — Latin letters and digits are also stacked upright).
+  writingMode: el.writingMode === 'vertical' ? 'vertical-rl' : undefined,
+  textOrientation: el.writingMode === 'vertical' ? 'upright' : undefined,
 })
 
 /**
@@ -1906,12 +2072,20 @@ function RichText({ el, pxPerMm, pagenumText }: { el: El; pxPerMm: number; pagen
   const gapPx = mmToPx(ptToMm((el.spaceBeforePt ?? 0) + (el.spaceAfterPt ?? 0)), pxPerMm)
   const shiftPx = mmToPx(ptToMm(el.baselineShiftPt ?? 0), pxPerMm)
   const modePx = el.baselineMode === 'super' ? -mmToPx(ptToMm(el.fontSizePt ?? 14) * 0.35, pxPerMm) : el.baselineMode === 'sub' ? mmToPx(ptToMm(el.fontSizePt ?? 14) * 0.2, pxPerMm) : 0
+  // Multi-column body text (v0.7.0): the paragraph divs flow through CSS
+  // columns on this root. Disabled for vertical writing (columns there are
+  // the writing direction itself) and combined with the scale transform.
+  const colCount = el.writingMode === 'vertical' ? 1 : Math.min(3, Math.max(1, Math.floor(el.columns ?? 1)))
   const inner: React.CSSProperties = {
     transform: (el.hScale ?? 100) !== 100 || (el.vScale ?? 100) !== 100 ? `scale(${(el.hScale ?? 100) / 100}, ${(el.vScale ?? 100) / 100})` : undefined,
     transformOrigin: 'left top',
     position: 'relative',
     top: modePx - shiftPx || undefined,
     fontSize: el.baselineMode ? '65%' : undefined,
+    columnCount: colCount > 1 ? colCount : undefined,
+    columnGap: colCount > 1 ? mmToPx(el.columnGapMm ?? 4, pxPerMm) : undefined,
+    columnFill: colCount > 1 ? 'balance' : undefined,
+    height: colCount > 1 ? '100%' : undefined,
   }
   return (
     <div style={inner}>
@@ -2015,10 +2189,43 @@ function FillStroke({ el, onChange, compact = false }: {
 }
 
 // ================= Shared element visuals =================
-/** Image with optional mask clip and inner offset/scale. Same math as the web viewer. */
-function ImgVisual({ el, pxPerMm }: { el: El; pxPerMm: number }) {
-  if (!el.src) return null
+/** Image with optional mask clip and inner offset/scale. Same math as the web viewer.
+ *  With `editable` (editor canvas only), a source-less image renders as a
+ *  placeholder frame (template photo slots). */
+function ImgVisual({ el, pxPerMm, editable = false }: { el: El; pxPerMm: number; editable?: boolean }) {
+  if (!el.src) {
+    if (!editable) return null
+    return (
+      <div className="img-placeholder">
+        <Icon d={I.image} size={22} />
+        <span>画像</span>
+      </div>
+    )
+  }
   const clip = el.mask ? maskClipPath(el.mask, el.w, el.h) : undefined
+  if (el.crop) {
+    // Crop (v0.7.0): the full image is sized so the crop region maps exactly
+    // onto the frame, then shifted so the region's top-left is at the origin.
+    const fullWPx = mmToPx(el.w / el.crop.w, pxPerMm)
+    const fullHPx = mmToPx(el.h / el.crop.h, pxPerMm)
+    return (
+      <div style={{ width: '100%', height: '100%', overflow: 'hidden', clipPath: clip }}>
+        <img
+          src={el.src}
+          alt=""
+          draggable={false}
+          style={{
+            width: fullWPx,
+            height: fullHPx,
+            maxWidth: 'none',
+            objectFit: 'fill',
+            display: 'block',
+            transform: `translate(${-el.crop.x * fullWPx}px, ${-el.crop.y * fullHPx}px)`,
+          }}
+        />
+      </div>
+    )
+  }
   return (
     <div style={{ width: '100%', height: '100%', overflow: 'hidden', clipPath: clip }}>
       <img
@@ -2150,7 +2357,7 @@ interface DragState {
   targets: SnapTargets | null
 }
 
-function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showMargin, snapOn, gridOn, gridSnap, editingText, extraElements = [], pagenumText = '', maskEditId = null, extraSnapV, extraSnapH, marqueeEnabled, eyedropperActive, isoGroupId = null, onSelectIds, onBeginChange, onUpdate, onUpdateMany, onEditText, onPaletteDrop, onDropFiles, onMaskEdit, onAltDragSet, onPagePress, onTextRange, onEyedropper, onIsolate }: {
+function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showMargin, snapOn, gridOn, gridSnap, editingText, extraElements = [], pagenumText = '', maskEditId = null, cropEditId = null, onCropEdit, extraSnapV, extraSnapH, marqueeEnabled, eyedropperActive, isoGroupId = null, onSelectIds, onBeginChange, onUpdate, onUpdateMany, onEditText, onPaletteDrop, onDropFiles, onMaskEdit, onAltDragSet, onPagePress, onTextRange, onEyedropper, onIsolate }: {
   page: Page
   pageIdx: number
   settings: Settings
@@ -2168,6 +2375,9 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
   /** Text shown for page-number elements on this canvas (e.g. "3", or "#" on a master). */
   pagenumText?: string
   maskEditId?: string | null
+  /** Element currently in crop mode (v0.7.0), or null. */
+  cropEditId?: string | null
+  onCropEdit?: (id: string | null) => void
   /** Page-local snap targets (mm) from the user's ruler guides. */
   extraSnapV?: number[]
   extraSnapH?: number[]
@@ -2230,10 +2440,36 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
   const unitEls = page.elements.filter((e) => unitIds.includes(e.id) && selectable(e))
   const unitBox = unitEls.length > 1 ? selectionBox(unitEls) : null
 
+  /** Crop-mode drag (v0.7.0): pan moves the crop region over the source
+   *  image; edge/corner handles resize it. Movement is converted to image
+   *  fractions using the full-image size displayed at drag start. */
+  const startCropDrag = (e: React.PointerEvent, el: El, mode: CropDragMode) => {
+    if (!el.crop) return
+    e.stopPropagation()
+    onBeginChange()
+    const crop0 = el.crop
+    const fullW = el.w / crop0.w
+    const fullH = el.h / crop0.h
+    const sx = e.clientX
+    const sy = e.clientY
+    const move = (ev: PointerEvent) => {
+      const dxF = (ev.clientX - sx) / pxPerMm / fullW
+      const dyF = (ev.clientY - sy) / pxPerMm / fullH
+      onUpdate(el.id, { crop: adjustCrop(crop0, mode, dxF, dyF) })
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
   const startDrag = (e: React.PointerEvent, rawEl: El, mode: DragState['mode'], itemsOverride?: El[]) => {
     const el = page.elements.find((o) => o.id === rawEl.id) ?? rawEl
     if (el.locked || el.userLocked || el.hidden) return
     e.stopPropagation()
+    if (cropEditId && cropEditId !== el.id) onCropEdit?.(null)
     if (eyedropperActive && mode === 'move') { onEyedropper?.(el); return }
     if (mode === 'move' && e.shiftKey) {
       onSelectIds(expandGroups([el.id]), true)
@@ -2476,6 +2712,7 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
           if (el.hidden) return null
           const isSel = selIds.includes(el.id)
           const isMaskEdit = maskEditId === el.id
+          const isCropEdit = cropEditId === el.id && el.type === 'image' && !!el.src && !!el.crop
           const inIsoDim = isoGroupId && el.groupId !== isoGroupId
           const style: React.CSSProperties = {
             left: mmToPx(el.x, pxPerMm),
@@ -2490,11 +2727,12 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
           return (
             <div
               key={el.id}
-              className={[isSel ? 'el selected' : 'el', isMaskEdit ? 'mask-editing' : '', el.userLocked ? 'user-locked' : '', inIsoDim ? 'iso-dim' : ''].filter(Boolean).join(' ')}
+              className={[isSel ? 'el selected' : 'el', isMaskEdit ? 'mask-editing' : '', isCropEdit ? 'crop-editing' : '', el.userLocked ? 'user-locked' : '', inIsoDim ? 'iso-dim' : ''].filter(Boolean).join(' ')}
               style={style}
-              onPointerDown={(e) => startDrag(e, el, 'move')}
+              onPointerDown={(e) => { if (isCropEdit) startCropDrag(e, el, 'pan'); else startDrag(e, el, 'move') }}
               onDoubleClick={(e) => {
                 e.stopPropagation()
+                if (isCropEdit) { onCropEdit?.(null); return }
                 if (el.groupId && isoGroupId !== el.groupId && onIsolate) {
                   onIsolate(el.groupId)
                   onSelectIds([el.id])
@@ -2505,7 +2743,7 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
               }}
             >
               <div style={{ width: '100%', height: '100%', transform: flipTransform(el) }}>
-                {el.type === 'image' && <ImgVisual el={el} pxPerMm={pxPerMm} />}
+                {el.type === 'image' && <ImgVisual el={el} pxPerMm={pxPerMm} editable />}
                 {(el.type === 'rect' || el.type === 'ellipse') && <ShapeVisual el={el} pxPerMm={pxPerMm} />}
                 {el.type === 'line' && <LineVisual el={el} pxPerMm={pxPerMm} />}
                 {el.type === 'text' && el.warp && editingText !== el.id
@@ -2538,10 +2776,29 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, selIds, showBleed, showM
                     )
                   )}
               </div>
-              {isSel && selIds.length === 1 && !isMaskEdit && (
+              {isSel && selIds.length === 1 && !isMaskEdit && !isCropEdit && (
                 <>
                   <span className="handle rot" onPointerDown={(e) => startDrag(e, el, 'rotate')} />
                   <span className="handle se" onPointerDown={(e) => startDrag(e, el, 'resize')} />
+                </>
+              )}
+              {isCropEdit && el.crop && (
+                <>
+                  <img
+                    className="crop-ghost"
+                    src={el.src}
+                    alt=""
+                    draggable={false}
+                    style={{
+                      width: mmToPx(el.w / el.crop.w, pxPerMm),
+                      height: mmToPx(el.h / el.crop.h, pxPerMm),
+                      left: -mmToPx((el.crop.x / el.crop.w) * el.w, pxPerMm),
+                      top: -mmToPx((el.crop.y / el.crop.h) * el.h, pxPerMm),
+                    }}
+                  />
+                  {(['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'] as CropDragMode[]).map((pos) => (
+                    <span key={pos} className={`crop-handle ${pos}`} onPointerDown={(e) => startCropDrag(e, el, pos)} />
+                  ))}
                 </>
               )}
             </div>
@@ -2704,6 +2961,9 @@ function ControlProps({ el, onChange, onLive, onTracking, onTrackingLive, rangeA
             <button type="button" className={el.align === 'right' ? 'ctx-toggle on' : 'ctx-toggle'} title="右揃え" onClick={() => onChange({ align: 'right' })}>右</button>
             <button type="button" className={el.align === 'justify' ? 'ctx-toggle on' : 'ctx-toggle'} title="均等配置" onClick={() => onChange({ align: 'justify' })}>均</button>
           </span>
+          {el.type === 'text' && (
+            <button type="button" className={el.writingMode === 'vertical' ? 'ctx-toggle on' : 'ctx-toggle'} title="縦書き（英数字も1文字ずつ縦配置）" onClick={() => onChange({ writingMode: el.writingMode === 'vertical' ? undefined : 'vertical' })}>縦</button>
+          )}
         </div>
       )}
       {el.type === 'text' && (
@@ -2775,7 +3035,7 @@ function ControlProps({ el, onChange, onLive, onTracking, onTrackingLive, rangeA
 }
 
 // ================= Element panel =================
-function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign, onDistribute, onFlip, onGroup, onUngroup, grouped, onTracking, onTrackingLive, rangeActive, maskEditing = false, onToggleMaskEdit }: {
+function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign, onDistribute, onFlip, onGroup, onUngroup, grouped, onTracking, onTrackingLive, rangeActive, maskEditing = false, onToggleMaskEdit, cropEditing = false, onToggleCropEdit, onReplaceImage }: {
   el: El
   onChange: (patch: Partial<El>) => void
   onLive: (patch: Partial<El>) => void
@@ -2793,6 +3053,9 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
   rangeActive: boolean
   maskEditing?: boolean
   onToggleMaskEdit?: () => void
+  cropEditing?: boolean
+  onToggleCropEdit?: () => void
+  onReplaceImage?: () => void
 }) {
   const geo = (label: string, key: 'x' | 'y' | 'w' | 'h') => (
     <label className="field small"><span>{label}</span>
@@ -2934,6 +3197,27 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
               <UnitInput kind="pt" unit="pt" step={1} min={0} value={el.spaceAfterPt ?? 0} onCommit={(v) => onChange({ spaceAfterPt: v })} onLive={(v) => onLive({ spaceAfterPt: v })} />
             </label>
           </div>
+          <div className="btn-row">
+            <button className={el.writingMode === 'vertical' ? 'toggle on' : ''} onClick={() => onChange({ writingMode: el.writingMode === 'vertical' ? undefined : 'vertical' })}>縦書き</button>
+          </div>
+          {el.writingMode === 'vertical'
+            ? <p className="muted">縦書きでは英数字も1文字ずつ縦に配置します（縦中横方式）。段組は横書きでのみ有効です。</p>
+            : (
+              <div className="grid2">
+                <label className="field small"><span>段組</span>
+                  <select value={el.columns ?? 1} onChange={(e) => onChange({ columns: Number(e.target.value) })}>
+                    <option value={1}>なし（1段）</option>
+                    <option value={2}>2段</option>
+                    <option value={3}>3段</option>
+                  </select>
+                </label>
+                {(el.columns ?? 1) > 1 && (
+                  <label className="field small"><span>段間隔 mm</span>
+                    <UnitInput kind="mm" unit="mm" step={1} min={0} max={30} value={el.columnGapMm ?? 4} onCommit={(v) => onChange({ columnGapMm: v })} onLive={(v) => onLive({ columnGapMm: v })} />
+                  </label>
+                )}
+              </div>
+            )}
         </>
       )}
       {el.type === 'text' && (
@@ -2968,6 +3252,17 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
       )}
       {el.type === 'image' && (
         <>
+          <div className="btn-row">
+            <button onClick={onReplaceImage}>{el.src ? '画像を差し替え' : '画像を設定'}</button>
+            {el.src && (
+              <button className={cropEditing ? 'toggle on' : ''} onClick={onToggleCropEdit}>
+                {cropEditing ? 'トリミングを終了' : 'トリミング'}
+              </button>
+            )}
+            {el.crop && <button onClick={() => onChange({ crop: undefined })}>トリミング解除</button>}
+          </div>
+          {el.crop && <p className="muted">トリミング中は「写真の位置・拡大」は無効です（切り抜き範囲が優先されます）。元の画像はそのまま保持され、いつでも再調整できます。</p>}
+          {!el.src && <p className="muted">画像が未設定です。「画像を設定」から写真を選ぶか、このページへ画像ファイルをドロップしてください。</p>}
           <dl className="img-meta">
             <div><dt>ファイル名</dt><dd>{el.fileName ?? '（不明）'}</dd></div>
             <div><dt>元のサイズ</dt><dd>{el.natW && el.natH ? `${el.natW}×${el.natH}px` : '（不明）'}</dd></div>
@@ -3003,18 +3298,22 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
                 onBlur={(e) => onChange({ mask: { ...el.mask!, radiusMm: Number(e.target.value) || 0 } })} />
             </label>
           )}
-          <div className="grid2">
-            {imgNum('写真の位置 X mm', 'imgX')}
-            {imgNum('写真の位置 Y mm', 'imgY')}
-          </div>
-          <label className="field"><span>写真の拡大 {Math.round((el.imgScale ?? 1) * 100)}%</span>
-            <input
-              type="range" min={1} max={3} step={0.05} value={el.imgScale ?? 1}
-              onChange={(e) => onLive({ imgScale: Number(e.target.value) })}
-              onMouseUp={(e) => onChange({ imgScale: Number((e.target as HTMLInputElement).value) })}
-              onBlur={(e) => onChange({ imgScale: Number(e.target.value) })}
-            />
-          </label>
+          {!el.crop && (
+            <>
+              <div className="grid2">
+                {imgNum('写真の位置 X mm', 'imgX')}
+                {imgNum('写真の位置 Y mm', 'imgY')}
+              </div>
+              <label className="field"><span>写真の拡大 {Math.round((el.imgScale ?? 1) * 100)}%</span>
+                <input
+                  type="range" min={1} max={3} step={0.05} value={el.imgScale ?? 1}
+                  onChange={(e) => onLive({ imgScale: Number(e.target.value) })}
+                  onMouseUp={(e) => onChange({ imgScale: Number((e.target as HTMLInputElement).value) })}
+                  onBlur={(e) => onChange({ imgScale: Number(e.target.value) })}
+                />
+              </label>
+            </>
+          )}
           {el.mask && (
             <div className="btn-row">
               <button className={maskEditing ? 'toggle on' : ''} onClick={onToggleMaskEdit}>

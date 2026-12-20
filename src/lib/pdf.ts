@@ -206,7 +206,13 @@ export function layoutText(el: El, metrics: FontMetricsLike, textOverride?: stri
 
   const indentL = el.indentLeftMm ?? 0
   const indentR = el.indentRightMm ?? 0
-  const avail = Math.max(1, el.w - indentL - indentR)
+  // Multi-column body text (v0.7.0): wrap into columns of the reduced width,
+  // then redistribute the finished lines into columns below.
+  const colCount = Math.min(3, Math.max(1, Math.floor(el.columns ?? 1)))
+  const colGap = Math.max(0, el.columnGapMm ?? 4)
+  const fullAvail = Math.max(1, el.w - indentL - indentR)
+  const colWidth = colCount > 1 ? Math.max(1, (fullAvail - colGap * (colCount - 1)) / colCount) : fullAvail
+  const avail = colWidth
   const align = el.align ?? 'left'
   const gapMm = ptToMm((el.spaceBeforePt ?? 0) + (el.spaceAfterPt ?? 0)) * vScale
 
@@ -277,6 +283,111 @@ export function layoutText(el: El, metrics: FontMetricsLike, textOverride?: stri
       baseline += lineAdvance
     })
   })
+
+  if (colCount > 1 && lines.length > 0) {
+    // Redistribute the wrapped lines into columns (CSS column-fill: balance,
+    // capped by the lines that fit the box height). Lines keep their internal
+    // spacing; each column restarts at the first line's baseline.
+    const firstBaseline = lines[0].baselineMm
+    const origBaselines = lines.map((l) => l.baselineMm)
+    const maxLines = Math.max(1, Math.floor((el.h - blockTop) / lineAdvance))
+    let chunk = Math.ceil(lines.length / colCount)
+    if (chunk > maxLines) chunk = maxLines
+    lines.forEach((line, i) => {
+      const col = Math.floor(i / chunk)
+      if (col === 0) return
+      line.baselineMm = firstBaseline + (origBaselines[i] - origBaselines[col * chunk])
+      const dx = col * (colWidth + colGap)
+      line.xMm += dx
+      for (const c of line.chars) c.xMm += dx
+    })
+  }
+
+  return {
+    lines,
+    fontSizeMm: fsMm,
+    underlineOffsetMm: (-metrics.underlinePosition / upem) * fsMm,
+    underlineThicknessMm: Math.max(0.2, (metrics.underlineThickness / upem) * fsMm),
+    strikeOffsetMm: metrics.strikeoutPosition !== undefined ? (-metrics.strikeoutPosition / upem) * fsMm : fsMm * 0.3,
+    strikeThicknessMm: metrics.strikeoutSize !== undefined ? Math.max(0.2, (metrics.strikeoutSize / upem) * fsMm) : Math.max(0.2, fsMm * 0.05),
+  }
+}
+
+/**
+ * Vertical writing layout (v0.7.0), mirroring the editor's CSS
+ * `writing-mode: vertical-rl; text-orientation: upright`: every character —
+ * kanji, kana, Latin letters and digits alike — stays upright and advances
+ * downward (縦中横方式; multi-digit grouping is not performed). Columns
+ * progress right to left. Each character is emitted as its own LaidLine so
+ * the existing per-char drawing path can place it; underline/strikethrough
+ * bands are not drawn for vertical text.
+ */
+export function layoutVerticalText(el: El, metrics: FontMetricsLike, textOverride?: string): TextLayout {
+  const rawText = textOverride ?? el.text ?? ''
+  const modeScale = el.baselineMode ? 0.65 : 1
+  const fsMm = ptToMm((el.fontSizePt ?? 14) * modeScale)
+  const hScale = (el.hScale ?? 100) / 100
+  const vScale = (el.vScale ?? 100) / 100
+  const lh = el.lineHeight ?? 1.4
+  const upem = metrics.unitsPerEm || 1000
+  const ascentMm = (metrics.ascent / upem) * fsMm * vScale
+  const colW = lh * fsMm * vScale
+  const indentL = el.indentLeftMm ?? 0
+  const indentR = el.indentRightMm ?? 0
+  const align = el.align ?? 'left'
+
+  interface VChar { ch: string; vAdv: number; gw: number }
+  const segs = trackingSegments(rawText, el.tracking ?? 0, el.type === 'text' ? el.spans : undefined)
+  const paragraphs: VChar[][] = [[]]
+  for (const seg of segs) {
+    const parts = seg.text.split('\n')
+    parts.forEach((part, i) => {
+      if (i > 0) paragraphs.push([])
+      for (const ch of part) {
+        const trackMm = (seg.tracking / 1000) * fsMm * vScale
+        paragraphs[paragraphs.length - 1].push({
+          ch,
+          vAdv: fsMm * vScale + trackMm,
+          gw: (metrics.advanceOf(ch.codePointAt(0) ?? 0) / upem) * fsMm * hScale,
+        })
+      }
+    })
+  }
+
+  const lines: LaidLine[] = []
+  let colIndex = 0
+  const colLeft = () => el.w - indentR - (colIndex + 1) * colW
+  let column: { vc: VChar; top: number }[] = []
+  let y = 0
+  const flushColumn = () => {
+    if (column.length === 0) return
+    const usedH = column[column.length - 1].top + column[column.length - 1].vc.vAdv
+    let shift = 0
+    if (align === 'center') shift = Math.max(0, (el.h - usedH) / 2)
+    else if (align === 'right') shift = Math.max(0, el.h - usedH)
+    const left = colLeft()
+    for (const { vc, top } of column) {
+      const x = left + (colW - vc.gw) / 2
+      lines.push({
+        baselineMm: top + shift + ascentMm,
+        chars: [{ ch: vc.ch, xMm: x, advanceMm: vc.vAdv }],
+        widthMm: vc.gw,
+        xMm: x,
+      })
+    }
+    column = []
+    y = 0
+    colIndex++
+  }
+  for (const para of paragraphs) {
+    for (const vc of para) {
+      if (column.length > 0 && y + vc.vAdv > el.h + 0.01) flushColumn()
+      column.push({ vc, top: y })
+      y += vc.vAdv
+    }
+    flushColumn() // a paragraph break starts a new column
+  }
+  void indentL
 
   return {
     lines,
@@ -444,6 +555,38 @@ export function coverRect(el: El, natW: number, natH: number): CoverRect {
     w: dw * s,
     h: dh * s,
   }
+}
+
+/**
+ * Drawn-image rect (element-local mm) for a cropped image (v0.7.0): the full
+ * image is scaled so the crop region maps exactly onto the element frame;
+ * the renderer clips to the frame/mask as usual.
+ */
+export function cropImageRect(el: El): CoverRect {
+  const c = el.crop!
+  return {
+    x: (-c.x / c.w) * el.w,
+    y: (-c.y / c.h) * el.h,
+    w: el.w / c.w,
+    h: el.h / c.h,
+  }
+}
+
+/**
+ * The crop region that reproduces the element's current cover-fit view
+ * (coverRect incl. imgX/imgY/imgScale), used when the user first enters crop
+ * mode so the picture does not jump. Fractions of the natural image.
+ */
+export function initialCropFromCover(el: El, natW: number, natH: number): { x: number; y: number; w: number; h: number } {
+  if (natW <= 0 || natH <= 0 || el.w <= 0 || el.h <= 0) return { x: 0, y: 0, w: 1, h: 1 }
+  const rect = coverRect(el, natW, natH)
+  const clamp = (v: number) => Math.min(1, Math.max(0, v))
+  const x = clamp(-rect.x / rect.w)
+  const y = clamp(-rect.y / rect.h)
+  const w = clamp(Math.min(el.w / rect.w, 1 - x))
+  const h = clamp(Math.min(el.h / rect.h, 1 - y))
+  const r4 = (n: number) => Math.round(n * 10000) / 10000
+  return { x: r4(x), y: r4(y), w: r4(Math.max(0.01, w)), h: r4(Math.max(0.01, h)) }
 }
 
 // ---- trim marks (Illustrator-style Japanese marks) ----

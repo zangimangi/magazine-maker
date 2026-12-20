@@ -50,6 +50,15 @@ import {
   effectiveDpi,
   imageScalePct,
   spineWarnings,
+  adjustCrop,
+  clampCrop,
+  MIN_CROP,
+  extractProjectImages,
+  restoreProjectImages,
+  reassignProjectIds,
+  imageExtForDataUrl,
+  imageMimeForPath,
+  PAGE_TEMPLATES,
 } from './logic'
 import type { El, MasterPage, Page, Project } from '../types'
 
@@ -672,5 +681,116 @@ describe('per-range tracking spans', () => {
     })
     expect(html).toContain('letter-spacing:0.25em')
     expect(html).toContain('>cd</span>')
+  })
+})
+
+describe('v0.7.0 image crop', () => {
+  it('clampCrop keeps the region inside the unit square with a minimum size', () => {
+    expect(clampCrop({ x: -0.2, y: 0.5, w: 0.4, h: 0.9 })).toEqual({ x: 0, y: 0.1, w: 0.4, h: 0.9 })
+    expect(clampCrop({ x: 0.99, y: 0.99, w: 0.01, h: 0.01 })).toEqual({ x: 1 - MIN_CROP, y: 1 - MIN_CROP, w: MIN_CROP, h: MIN_CROP })
+  })
+  it('adjustCrop pans and clamps at the image edges', () => {
+    const c = { x: 0.2, y: 0.2, w: 0.5, h: 0.5 }
+    expect(adjustCrop(c, 'pan', 0.1, -0.05)).toEqual({ x: 0.3, y: 0.15, w: 0.5, h: 0.5 })
+    expect(adjustCrop(c, 'pan', 0.9, 0)).toEqual({ x: 0.5, y: 0.2, w: 0.5, h: 0.5 })
+    expect(adjustCrop(c, 'pan', -0.9, 0).x).toBe(0)
+  })
+  it('adjustCrop resizes from edges and corners', () => {
+    const c = { x: 0.2, y: 0.2, w: 0.5, h: 0.5 }
+    expect(adjustCrop(c, 'e', 0.2, 0)).toEqual({ x: 0.2, y: 0.2, w: 0.7, h: 0.5 })
+    expect(adjustCrop(c, 'w', 0.1, 0)).toEqual({ x: 0.3, y: 0.2, w: 0.4, h: 0.5 })
+    expect(adjustCrop(c, 'nw', 0.1, -0.1)).toEqual({ x: 0.3, y: 0.1, w: 0.4, h: 0.6 })
+    expect(adjustCrop(c, 'se', -0.49, 0).w).toBe(MIN_CROP)
+    expect(adjustCrop(c, 'n', 0, 0.49).h).toBe(MIN_CROP)
+  })
+})
+
+describe('v0.7.0 project ZIP packaging', () => {
+  const img = (id: string, src?: string): El => ({ id, type: 'image', x: 0, y: 0, w: 10, h: 10, rotation: 0, src })
+  const proj = (): Project => ({
+    id: 'p1', name: 'zipテスト',
+    settings: { widthMm: 210, heightMm: 297, orientation: 'portrait', bindingSide: 'left', binding: 'saddle', paperId: 'standard', marginMm: 5 },
+    pages: [{ id: 'pg1', elements: [img('a', 'data:image/jpeg;base64,AAAA'), img('b', 'data:image/jpeg;base64,AAAA'), img('c', 'data:image/png;base64,BBBB')] }],
+    masters: [{ id: 'm1', name: '親1', elements: [img('d', 'data:image/webp;base64,CCCC')] }],
+    createdAt: 1, updatedAt: 2,
+  })
+  it('extractProjectImages replaces data URLs with paths and dedupes', () => {
+    const { project, images } = extractProjectImages(proj())
+    expect(images).toHaveLength(3)
+    expect(images.map((i) => i.path)).toEqual(['images/img-1.jpg', 'images/img-2.png', 'images/img-3.webp'])
+    const els = project.pages[0].elements
+    expect(els[0].src).toBe('images/img-1.jpg')
+    expect(els[1].src).toBe('images/img-1.jpg') // same data URL stored once
+    expect(project.masters?.[0].elements[0].src).toBe('images/img-3.webp')
+    // input not mutated
+    expect(proj().pages[0].elements[0].src).toContain('data:')
+  })
+  it('restoreProjectImages round-trips the extraction', () => {
+    const original = proj()
+    const { project, images } = extractProjectImages(original)
+    const restored = restoreProjectImages(project, new Map(images.map((i) => [i.path, i.dataUrl])))
+    expect(restored).toEqual(original)
+  })
+  it('imageExtForDataUrl / imageMimeForPath map the supported types', () => {
+    expect(imageExtForDataUrl('data:image/png;base64,x')).toBe('png')
+    expect(imageExtForDataUrl('data:image/jpeg;base64,x')).toBe('jpg')
+    expect(imageMimeForPath('images/img-2.png')).toBe('image/png')
+    expect(imageMimeForPath('images/img-3.webp')).toBe('image/webp')
+  })
+  it('reassignProjectIds refreshes every id and remaps master references', () => {
+    let n = 0
+    const out = reassignProjectIds(proj(), () => `new-${++n}`)
+    expect(out.id).toBe('new-1')
+    const allIds = [out.id, ...out.pages.map((p) => p.id), ...out.pages.flatMap((p) => p.elements.map((e) => e.id)), ...(out.masters ?? []).map((m) => m.id)]
+    expect(new Set(allIds).size).toBe(allIds.length)
+    const withMaster: Project = { ...proj(), pages: [{ id: 'pg9', masterId: 'm1', elements: [] }] }
+    let k = 0
+    const out2 = reassignProjectIds(withMaster, () => `id-${++k}`)
+    expect(out2.pages[0].masterId).toBe(out2.masters?.[0].id)
+    expect(out2.pages[0].masterId).not.toBe('m1')
+  })
+})
+
+describe('v0.7.0 page templates', () => {
+  let n = 0
+  const makeId = () => `t-${++n}`
+  it('provides 4-6 templates', () => {
+    expect(PAGE_TEMPLATES.length).toBeGreaterThanOrEqual(4)
+    expect(PAGE_TEMPLATES.length).toBeLessThanOrEqual(6)
+  })
+  it('every template stays inside the page and has unique ids', () => {
+    for (const t of PAGE_TEMPLATES) {
+      const els = t.build(210, 297, 5, makeId)
+      expect(els.length).toBeGreaterThan(0)
+      expect(new Set(els.map((e) => e.id)).size).toBe(els.length)
+      for (const e of els) {
+        expect(e.x).toBeGreaterThanOrEqual(0)
+        expect(e.y).toBeGreaterThanOrEqual(0)
+        expect(e.x + e.w).toBeLessThanOrEqual(210.01)
+        expect(e.y + e.h).toBeLessThanOrEqual(297.01)
+      }
+    }
+  })
+  it('full-photo is one full-bleed image; article body uses 2 columns', () => {
+    const full = PAGE_TEMPLATES.find((t) => t.id === 'full-photo')!.build(148, 148, 5, makeId)
+    expect(full).toHaveLength(1)
+    expect(full[0]).toMatchObject({ type: 'image', x: 0, y: 0, w: 148, h: 148 })
+    const article = PAGE_TEMPLATES.find((t) => t.id === 'article')!.build(210, 297, 5, makeId)
+    const body = article.find((e) => e.type === 'text' && (e.columns ?? 1) > 1)
+    expect(body).toBeTruthy()
+    expect(body?.columns).toBe(2)
+  })
+  it('buildViewerHtml renders vertical writing and columns', () => {
+    const html = buildViewerHtml({
+      title: 't', widthMm: 100, heightMm: 100, bindingSide: 'left',
+      pages: [[
+        { id: 'v', type: 'text', x: 0, y: 0, w: 50, h: 80, rotation: 0, text: '縦書き', writingMode: 'vertical' },
+        { id: 'c', type: 'text', x: 0, y: 0, w: 90, h: 80, rotation: 0, text: '段組', columns: 2, columnGapMm: 6 },
+        { id: 'i', type: 'image', x: 0, y: 0, w: 50, h: 50, rotation: 0, src: 'data:image/jpeg;base64,x', crop: { x: 0.25, y: 0.25, w: 0.5, h: 0.5 } },
+      ]],
+    })
+    expect(html).toContain('writing-mode:vertical-rl')
+    expect(html).toContain('column-count:2')
+    expect(html).toContain('width:200.0000%') // crop: full image is 1/0.5 = 2x the frame
   })
 })

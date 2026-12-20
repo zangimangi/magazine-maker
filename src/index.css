@@ -311,3 +311,26 @@ h3 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
 .print-seg.spine { background: #eceff3; display: flex; align-items: center; justify-content: center; }
 .print-spine-label { font-size: 10px; color: #888; writing-mode: vertical-rl; }
 .print-marks { position: absolute; left: 0; top: 0; z-index: 4; pointer-events: none; }
+
+/* ---- v0.7.0: crop mode, placeholders, templates, ZIP ---- */
+.el.crop-editing { outline: 1.5px dashed var(--accent); outline-offset: 0; cursor: grab; }
+.el.crop-editing .crop-ghost { position: absolute; max-width: none; object-fit: fill; opacity: 0.45; pointer-events: none; outline: 1px dashed rgba(0, 110, 200, 0.55); z-index: 4; }
+.crop-handle { position: absolute; width: 11px; height: 11px; background: #fff; border: 1.5px solid var(--accent); border-radius: 0; z-index: 6; touch-action: none; }
+.crop-handle.nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.crop-handle.n { left: 50%; top: -6px; transform: translateX(-50%); cursor: ns-resize; }
+.crop-handle.ne { right: -6px; top: -6px; cursor: nesw-resize; }
+.crop-handle.e { right: -6px; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
+.crop-handle.se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.crop-handle.s { left: 50%; bottom: -6px; transform: translateX(-50%); cursor: ns-resize; }
+.crop-handle.sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.crop-handle.w { left: -6px; top: 50%; transform: translateY(-50%); cursor: ew-resize; }
+.img-placeholder { width: 100%; height: 100%; box-sizing: border-box; border: 1.5px dashed #a8adb8; background: rgba(140, 150, 170, 0.12); color: #7a8191; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; font-size: 11px; pointer-events: none; }
+.list-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.list-head h2 { margin: 0; }
+.zip-btn { font-size: 10.5px; font-weight: 700; width: auto; padding: 0 6px; }
+.zip-msg { font-size: 12.5px; color: #445; margin: 6px 0; }
+.template-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.template-btn { text-align: left; padding: 7px 10px; font-size: 12.5px; background: #fff; border: 1px solid #d4d4da; border-radius: 5px; cursor: pointer; color: #333; }
+.template-btn:hover { border-color: var(--accent); color: var(--accent); }
+.template-confirm { margin-top: 10px; padding: 9px 10px; border: 1px solid #e3c2c2; background: #fdf3f3; border-radius: 5px; font-size: 12.5px; }
+.template-confirm p { margin: 0 0 8px; }

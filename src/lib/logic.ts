@@ -1,4 +1,4 @@
-import type { Binding, BindingSide, El, MaskSpec, MasterPage, Orientation, Page, Project, ShadowSpec, TrackingSpan, WarpKind } from '../types'
+import type { Binding, BindingSide, CropSpec, El, MaskSpec, MasterPage, Orientation, Page, Project, ShadowSpec, TrackingSpan, WarpKind } from '../types'
 
 export const BLEED_MM = 3
 export const CUSTOM_MIN_MM = 50
@@ -558,6 +558,256 @@ export function adjustSpansForTextChange(spans: TrackingSpan[] | undefined, oldT
   return normalizeSpans(out).map((s) => ({ ...s, end: Math.min(s.end, newText.length) })).filter((s) => s.end > s.start)
 }
 
+// ---- image crop (v0.7.0, non-destructive) ----
+
+/** Smallest allowed crop edge, as a fraction of the natural image size. */
+export const MIN_CROP = 0.05
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v))
+const round4 = (n: number) => Math.round(n * 10000) / 10000
+
+/** Clamp a crop region into the unit square, enforcing the minimum size. */
+export function clampCrop(c: CropSpec): CropSpec {
+  const w = Math.min(1, Math.max(MIN_CROP, c.w))
+  const h = Math.min(1, Math.max(MIN_CROP, c.h))
+  return {
+    x: round4(Math.min(clamp01(c.x), 1 - w)),
+    y: round4(Math.min(clamp01(c.y), 1 - h)),
+    w: round4(w),
+    h: round4(h),
+  }
+}
+
+export type CropDragMode = 'pan' | 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'
+
+/**
+ * Apply a crop-mode drag to a crop region. `dxFrac`/`dyFrac` are the pointer
+ * movement expressed as fractions of the natural image (the caller divides
+ * the mm movement by the displayed full-image size at drag start).
+ */
+export function adjustCrop(crop: CropSpec, mode: CropDragMode, dxFrac: number, dyFrac: number): CropSpec {
+  const c = { ...crop }
+  if (mode === 'pan') {
+    c.x = crop.x + dxFrac
+    c.y = crop.y + dyFrac
+    return clampCrop(c)
+  }
+  if (mode.includes('e')) c.w = crop.w + dxFrac
+  if (mode.includes('s')) c.h = crop.h + dyFrac
+  if (mode.includes('w')) {
+    const right = crop.x + crop.w
+    c.x = Math.min(crop.x + dxFrac, right - MIN_CROP)
+    c.w = right - c.x
+  }
+  if (mode.includes('n')) {
+    const bottom = crop.y + crop.h
+    c.y = Math.min(crop.y + dyFrac, bottom - MIN_CROP)
+    c.h = bottom - c.y
+  }
+  return clampCrop(c)
+}
+
+// ---- project ZIP packaging (v0.7.0) ----
+
+const DATA_URL_MIME_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/svg+xml': 'svg',
+}
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  svg: 'image/svg+xml',
+}
+
+/** File extension for an image data URL, from its MIME type. */
+export function imageExtForDataUrl(src: string): string {
+  const m = /^data:([^;,]+)/.exec(src)
+  return (m && DATA_URL_MIME_EXT[m[1].toLowerCase()]) || 'jpg'
+}
+
+/** MIME type for an image file name inside a project ZIP. */
+export function imageMimeForPath(path: string): string {
+  const ext = path.split('.').pop()?.toLowerCase() ?? ''
+  return EXT_TO_MIME[ext] ?? 'image/jpeg'
+}
+
+export interface ExtractedImages {
+  /** Project copy whose image `src` values are ZIP-relative paths (images/img-N.ext). */
+  project: Project
+  /** The extracted images, in path order. */
+  images: { path: string; dataUrl: string }[]
+}
+
+function mapProjectElements(p: Project, fn: (el: El) => El): Project {
+  const next = JSON.parse(JSON.stringify(p)) as Project
+  next.pages = next.pages.map((pg) => ({ ...pg, elements: pg.elements.map(fn) }))
+  next.masters = (next.masters ?? []).map((m) => ({ ...m, elements: m.elements.map(fn) }))
+  return next
+}
+
+/**
+ * Replace every embedded image data URL in a project with a ZIP-relative
+ * path, collecting the images on the side. Identical data URLs are stored
+ * once. The input project is not mutated.
+ */
+export function extractProjectImages(p: Project): ExtractedImages {
+  const bySrc = new Map<string, string>()
+  const images: { path: string; dataUrl: string }[] = []
+  const project = mapProjectElements(p, (el) => {
+    if (el.type !== 'image' || !el.src || !el.src.startsWith('data:')) return el
+    let path = bySrc.get(el.src)
+    if (!path) {
+      path = `images/img-${images.length + 1}.${imageExtForDataUrl(el.src)}`
+      bySrc.set(el.src, path)
+      images.push({ path, dataUrl: el.src })
+    }
+    return { ...el, src: path }
+  })
+  return { project, images }
+}
+
+/**
+ * Inverse of extractProjectImages: image `src` values that match a key of
+ * `dataUrlByPath` are replaced by the data URL. Unknown paths are left as-is.
+ */
+export function restoreProjectImages(p: Project, dataUrlByPath: Map<string, string>): Project {
+  return mapProjectElements(p, (el) => {
+    if (el.type !== 'image' || !el.src) return el
+    const dataUrl = dataUrlByPath.get(el.src)
+    return dataUrl ? { ...el, src: dataUrl } : el
+  })
+}
+
+/**
+ * Give a project a completely fresh set of ids (project, pages, elements,
+ * masters; page masterId references are remapped). Used when importing a
+ * project file so the import never overwrites an existing project.
+ */
+export function reassignProjectIds(p: Project, makeId: () => string): Project {
+  const next = JSON.parse(JSON.stringify(p)) as Project
+  next.id = makeId()
+  const masterIdMap = new Map<string, string>()
+  next.masters = (next.masters ?? []).map((m) => {
+    const nm = { ...m, id: makeId(), elements: m.elements.map((e) => ({ ...e, id: makeId() })) }
+    masterIdMap.set(m.id, nm.id)
+    return nm
+  })
+  next.pages = next.pages.map((pg) => ({
+    ...pg,
+    id: makeId(),
+    masterId: pg.masterId ? masterIdMap.get(pg.masterId) ?? null : pg.masterId ?? null,
+    elements: pg.elements.map((e) => ({ ...e, id: makeId() })),
+  }))
+  return next
+}
+
+// ---- page templates (v0.7.0, §3.3 補助テンプレート) ----
+
+export interface PageTemplate {
+  id: string
+  label: string
+  /** Build the elements for one page of the given size. Ids come from makeId. */
+  build: (pageW: number, pageH: number, marginMm: number, makeId: () => string) => El[]
+}
+
+const SAMPLE_BODY =
+  'ここに本文が入ります。旅の記録や日々の出来事など、写真にまつわる文章を自由に書くことができます。段落を分けて読みやすく配置しましょう。'
+const SAMPLE_BODY_LONG =
+  'ここに本文が入ります。旅の記録や日々の出来事など、写真にまつわる文章を自由に書くことができます。\n朝の光の中で見た景色、歩いた道のり、出会った人々のこと。一つひとつの場面を思い出しながら、言葉に残していきます。\n写真だけでは伝わらない空気や音まで届けられるよう、文章にも気を配りましょう。'
+
+const tplImg = (makeId: () => string, x: number, y: number, w: number, h: number): El => ({ id: makeId(), type: 'image', x, y, w, h, rotation: 0 })
+const tplText = (makeId: () => string, x: number, y: number, w: number, h: number, text: string, fontSizePt: number, extra: Partial<El> = {}): El => ({
+  id: makeId(), type: 'text', x, y, w, h, rotation: 0, text, fontSizePt, bold: false, color: '#222222', ...extra,
+})
+const r2 = (n: number) => Math.round(n * 100) / 100
+
+/** Auxiliary layout templates applied to a (basically empty) page. */
+export const PAGE_TEMPLATES: PageTemplate[] = [
+  {
+    id: 'full-photo',
+    label: '写真1枚（全面）',
+    build: (w, h, _m, makeId) => [tplImg(makeId, 0, 0, w, h)],
+  },
+  {
+    id: 'cover',
+    label: '表紙（写真＋タイトル）',
+    build: (w, h, _m, makeId) => [
+      tplImg(makeId, 0, 0, w, h),
+      tplText(makeId, r2(w * 0.08), r2(h * 0.68), r2(w * 0.84), r2(h * 0.14), 'タイトル', 36, { bold: true, color: '#ffffff', shadow: { dx: 0.5, dy: 0.5, blur: 1.5, opacity: 45 } }),
+      tplText(makeId, r2(w * 0.08), r2(h * 0.82), r2(w * 0.84), r2(h * 0.08), 'サブタイトル', 14, { color: '#ffffff', shadow: { dx: 0.5, dy: 0.5, blur: 1.5, opacity: 45 } }),
+    ],
+  },
+  {
+    id: 'photo-article',
+    label: '写真＋見出し＋本文',
+    build: (w, h, m, makeId) => {
+      const cw = w - m * 2
+      const imgH = r2((h - m * 2) * 0.48)
+      return [
+        tplImg(makeId, m, m, cw, imgH),
+        tplText(makeId, m, r2(m + imgH + 6), cw, 12, '見出し', 24, { bold: true }),
+        tplText(makeId, m, r2(m + imgH + 24), cw, r2(h - (m + imgH + 24) - m), SAMPLE_BODY, 11, { lineHeight: 1.7 }),
+      ]
+    },
+  },
+  {
+    id: 'grid2',
+    label: '写真2枚＋キャプション',
+    build: (w, h, m, makeId) => {
+      const cw = w - m * 2
+      const ch = h - m * 2
+      if (w >= h) {
+        const iw = r2((cw - 4) / 2)
+        const ih = r2(ch * 0.82)
+        return [
+          tplImg(makeId, m, m, iw, ih),
+          tplImg(makeId, r2(m + iw + 4), m, iw, ih),
+          tplText(makeId, m, r2(m + ih + 4), cw, r2(ch - ih - 4), 'キャプション', 10, { color: '#666666' }),
+        ]
+      }
+      const ih = r2((ch - 14) / 2)
+      return [
+        tplImg(makeId, m, m, cw, ih),
+        tplImg(makeId, m, r2(m + ih + 4), cw, ih),
+        tplText(makeId, m, r2(m + ih * 2 + 8), cw, 6, 'キャプション', 10, { color: '#666666' }),
+      ]
+    },
+  },
+  {
+    id: 'photo3',
+    label: '写真3枚（大1＋小2）',
+    build: (w, h, m, makeId) => {
+      const cw = w - m * 2
+      const ch = h - m * 2
+      const bigW = r2(cw * 0.62)
+      const smallW = r2(cw - bigW - 4)
+      const smallH = r2((ch - 4) / 2)
+      return [
+        tplImg(makeId, m, m, bigW, ch),
+        tplImg(makeId, r2(m + bigW + 4), m, smallW, smallH),
+        tplImg(makeId, r2(m + bigW + 4), r2(m + smallH + 4), smallW, smallH),
+      ]
+    },
+  },
+  {
+    id: 'article',
+    label: '見出し＋本文（2段組）',
+    build: (w, h, m, makeId) => {
+      const cw = w - m * 2
+      return [
+        tplText(makeId, m, m, cw, 14, '見出し', 26, { bold: true }),
+        tplText(makeId, m, r2(m + 22), cw, r2(h - m * 2 - 22), SAMPLE_BODY_LONG, 11, { lineHeight: 1.8, columns: 2, columnGapMm: 6 }),
+      ]
+    },
+  },
+]
+
 // ---- web export ----
 
 /** Longest edge (px) for images embedded in the exported web viewer. */
@@ -706,6 +956,11 @@ function viewerElHtml(el: El, pageW: number, pageH: number): string {
     case 'image': {
       if (!el.src) return ''
       const clip = el.mask ? `clip-path:${maskClipPath(el.mask, el.w, el.h)};` : ''
+      if (el.crop) {
+        const c = el.crop
+        const cropStyle = `width:${(100 / c.w).toFixed(4)}%;height:${(100 / c.h).toFixed(4)}%;max-width:none;object-fit:fill;display:block;transform:translate(${(-c.x * 100).toFixed(4)}%,${(-c.y * 100).toFixed(4)}%);`
+        return `<div style="${base}${fxStyle}"><div style="width:100%;height:100%;${clip}overflow:hidden;${flipStyle}"><img src="${el.src}" alt="" style="${cropStyle}"></div></div>`
+      }
       const scale = el.imgScale ?? 1
       const hasTransform = (el.imgX ?? 0) !== 0 || (el.imgY ?? 0) !== 0 || scale !== 1
       const transform = hasTransform
@@ -762,7 +1017,12 @@ function viewerElHtml(el: El, pageW: number, pageH: number): string {
         el.baselineShiftPt ? `position:relative;top:${((-ptToMm(el.baselineShiftPt) / pageW) * 100).toFixed(3)}cqw;` : '',
       ].join('')
       const wrapped = innerFx ? `<div style="${innerFx}">${body}</div>` : body
-      return `<div style="${base}${fxStyle}font-size:${fsCqw}cqw;font-weight:${effFontWeight(el)};color:${el.color ?? '#222'};font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em;line-height:${el.lineHeight ?? DEFAULT_LINE_HEIGHT};text-align:${el.align ?? 'left'};${deco ? `text-decoration:${deco};` : ''}${tStroke}white-space:pre-wrap;word-break:break-word;overflow:hidden;box-sizing:border-box;${pads}${flipStyle}">${wrapped}</div>`
+      // v0.7.0: vertical writing (縦中横) and multi-column body text.
+      const verticalCss = el.writingMode === 'vertical' ? 'writing-mode:vertical-rl;text-orientation:upright;' : ''
+      const colCss = el.writingMode !== 'vertical' && (el.columns ?? 1) > 1
+        ? `column-count:${el.columns};column-gap:${(((el.columnGapMm ?? 4) / pageW) * 100).toFixed(3)}cqw;column-fill:balance;`
+        : ''
+      return `<div style="${base}${fxStyle}font-size:${fsCqw}cqw;font-weight:${effFontWeight(el)};color:${el.color ?? '#222'};font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em;line-height:${el.lineHeight ?? DEFAULT_LINE_HEIGHT};text-align:${el.align ?? 'left'};${deco ? `text-decoration:${deco};` : ''}${tStroke}white-space:pre-wrap;word-break:break-word;overflow:hidden;box-sizing:border-box;${pads}${verticalCss}${colCss}${flipStyle}">${wrapped}</div>`
     }
   }
 }

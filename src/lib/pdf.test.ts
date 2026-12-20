@@ -3,6 +3,9 @@ import type { El, Project } from '../types'
 import {
   chooseHomePaper,
   coverRect,
+  cropImageRect,
+  initialCropFromCover,
+  layoutVerticalText,
   elementMat,
   hexToRgb,
   imposition,
@@ -330,5 +333,46 @@ describe('printChecks', () => {
     })
     const checks = printChecks(p, resolved(p))
     expect(checks.some((c) => c.kind === 'spine')).toBe(true)
+  })
+})
+
+describe('v0.7.0 crop / columns / vertical layout', () => {
+  it('cropImageRect maps the crop region onto the frame', () => {
+    const e = el({ type: 'image', w: 100, h: 50, crop: { x: 0.25, y: 0.5, w: 0.5, h: 0.25 } })
+    expect(cropImageRect(e)).toEqual({ x: -50, y: -100, w: 200, h: 200 })
+  })
+  it('initialCropFromCover reproduces the cover view of a wide image in a square frame', () => {
+    const e = el({ type: 'image', w: 100, h: 100 })
+    const c = initialCropFromCover(e, 2000, 1000)
+    // cover: image drawn 200x100, visible x range is the middle half
+    expect(c).toEqual({ x: 0.25, y: 0, w: 0.5, h: 1 })
+  })
+  it('layoutText with columns wraps narrower and redistributes lines into 2 columns', () => {
+    const text = 'あ'.repeat(200)
+    const one = layoutText(el({ type: 'text', w: 100, h: 100, text, fontSizePt: 10 }), fakeMetrics)
+    const two = layoutText(el({ type: 'text', w: 100, h: 100, text, fontSizePt: 10, columns: 2, columnGapMm: 4 }), fakeMetrics)
+    expect(two.lines.length).toBeGreaterThan(one.lines.length) // narrower lines -> more lines
+    const xs = new Set(two.lines.map((l) => Math.round(l.xMm)))
+    expect(xs.size).toBe(2) // lines live in two distinct columns
+    const colWidth = (100 - 4) / 2
+    for (const l of two.lines) expect(l.xMm).toBeLessThan(colWidth + 4 + 0.01)
+    // second column restarts near the top
+    const secondColFirst = two.lines[Math.ceil(two.lines.length / 2)]
+    expect(secondColFirst.baselineMm).toBeCloseTo(two.lines[0].baselineMm, 1)
+    expect(secondColFirst.xMm).toBeCloseTo(colWidth + 4, 1)
+  })
+  it('layoutVerticalText stacks characters downward and starts columns from the right', () => {
+    const layout = layoutVerticalText(el({ type: 'text', w: 60, h: 30, text: 'あいうえお', fontSizePt: 10, writingMode: 'vertical' }), fakeMetrics)
+    expect(layout.lines).toHaveLength(5)
+    const tops = layout.lines.map((l) => l.baselineMm)
+    expect([...tops].sort((a, b) => a - b)).toEqual(tops) // baselines descend in order
+    expect(layout.lines[0].xMm).toBeGreaterThan(30) // first column is on the right half
+  })
+  it('layoutVerticalText wraps to a new column on the left when the column fills', () => {
+    const layout = layoutVerticalText(el({ type: 'text', w: 60, h: 12, text: 'あいうえおかき', fontSizePt: 10, writingMode: 'vertical' }), fakeMetrics)
+    expect(layout.lines).toHaveLength(7)
+    const firstColX = layout.lines[0].xMm
+    const later = layout.lines[layout.lines.length - 1]
+    expect(later.xMm).toBeLessThan(firstColX)
   })
 })

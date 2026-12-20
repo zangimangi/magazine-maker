@@ -41,10 +41,12 @@ import { BLEED_MM, effFontWeight, lineWidthPt, ptToMm } from './logic'
 import {
   PT_PER_MM,
   coverRect,
+  cropImageRect,
   elementMat,
   hexToRgb,
   hexToCmyk,
   layoutText,
+  layoutVerticalText,
   layoutWarpText,
   matCompose,
   matScale,
@@ -321,7 +323,7 @@ function drawImageEl(page: PDFPage, ctx: RenderAssets, el: El, opts: DrawOpts) {
   const ref = asset.kind === 'lib' ? asset.image.ref : asset.ref
   const natW = el.natW ?? (asset.kind === 'lib' ? asset.image.width : asset.w)
   const natH = el.natH ?? (asset.kind === 'lib' ? asset.image.height : asset.h)
-  const rect = coverRect(el, natW, natH)
+  const rect = el.crop ? cropImageRect(el) : coverRect(el, natW, natH)
   const frame = bleedFrame(el, opts)
   const name = ensureResourceName(page, 'XObject', ref, 'Im')
   const ops: Ops = [pushGraphicsState(), ...framePathOps(el, frame), clip(), endPath(), pushGraphicsState()]
@@ -446,7 +448,9 @@ function drawTextEl(page: PDFPage, ctx: RenderAssets, el: El, pagenumText?: stri
     return
   }
 
-  const layout = layoutText(el, asset.metrics, el.type === 'pagenum' ? pagenumText : undefined)
+  const layout = el.writingMode === 'vertical'
+    ? layoutVerticalText(el, asset.metrics, el.type === 'pagenum' ? pagenumText : undefined)
+    : layoutText(el, asset.metrics, el.type === 'pagenum' ? pagenumText : undefined)
   const draws = buildChars(layout)
   if (el.shadow && alpha > 0) {
     const sAlpha = (Math.min(100, Math.max(0, el.shadow.opacity)) / 100) * alpha
@@ -455,8 +459,9 @@ function drawTextEl(page: PDFPage, ctx: RenderAssets, el: El, pagenumText?: stri
   }
   drawTextOps(page, ctx, el, asset, draws, layout.fontSizeMm, el.color, alpha)
 
-  // Underline / strikethrough bands.
-  if ((el.underline || el.strikethrough) && alpha > 0) {
+  // Underline / strikethrough bands. (Not drawn for vertical text: the bands
+  // would run along the column side in CSS, which this layout does not model.)
+  if ((el.underline || el.strikethrough) && alpha > 0 && el.writingMode !== 'vertical') {
     const ops: Ops = [pushGraphicsState()]
     if (alpha < 1) ops.push(setGraphicsState(opacityStateName(page, alpha)))
     ops.push(...fillColorOps(ctx, el.color))

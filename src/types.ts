@@ -18,6 +18,21 @@ export interface MaskSpec {
   radiusMm?: number
 }
 
+/**
+ * Non-destructive crop (v0.7.0): the visible region of the source image as
+ * fractions (0..1) of the natural image size. The region is stretched to fill
+ * the element frame. The original image data (`src`) is never modified, so
+ * the crop can be re-edited at any time. Absent = no crop (cover-fit display
+ * driven by imgX/imgY/imgScale). When present, crop takes precedence over
+ * imgX/imgY/imgScale in every renderer.
+ */
+export interface CropSpec {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
 /** Drop shadow (v0.5.0). Offsets/blur in mm, opacity in percent. Absent = no shadow. */
 export interface ShadowSpec {
   dx: number
@@ -105,6 +120,14 @@ export interface El {
   indentRightMm?: number
   spaceBeforePt?: number
   spaceAfterPt?: number
+  /** Non-destructive crop region (v0.7.0). Image only. See CropSpec. */
+  crop?: CropSpec
+  /** Vertical writing (v0.7.0): 'vertical' = vertical-rl, every character upright (縦中横方式). Text only. Warp takes precedence when both are set. */
+  writingMode?: 'vertical'
+  /** Column count for body text (v0.7.0): 2 or 3. Absent/1 = single column. Ignored for vertical writing and warped text. */
+  columns?: number
+  /** Gap between columns in mm (v0.7.0). Absent = 4mm. */
+  columnGapMm?: number
   /** Image source file name and natural pixel size (v0.5.0, display-only metadata). */
   fileName?: string
   natW?: number
