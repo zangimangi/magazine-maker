@@ -38,6 +38,18 @@ import {
   fontCss,
   trackingEm,
   GOOGLE_FONTS_HREF,
+  selectionBox,
+  distributePatches,
+  parseUnitValue,
+  shadowFilter,
+  flipTransform,
+  applyTrackingSpan,
+  trackingSegments,
+  adjustSpansForTextChange,
+  effFontWeight,
+  effectiveDpi,
+  imageScalePct,
+  spineWarnings,
 } from './logic'
 import type { El, MasterPage, Page, Project } from '../types'
 
@@ -55,11 +67,18 @@ describe('page count rules', () => {
     expect(validatePageCount('saddle', 4).length).toBeGreaterThan(0)
     expect(validatePageCount('saddle', 68).length).toBeGreaterThan(0)
   })
-  it('perfect: 24..200 valid, outside warns', () => {
+  it('perfect: no minimum (v0.5.0), only the 200-page cap warns', () => {
     expect(validatePageCount('perfect', 24)).toEqual([])
     expect(validatePageCount('perfect', 200)).toEqual([])
-    expect(validatePageCount('perfect', 23).length).toBeGreaterThan(0)
+    expect(validatePageCount('perfect', 8)).toEqual([])
+    expect(validatePageCount('perfect', 1)).toEqual([])
     expect(validatePageCount('perfect', 201).length).toBeGreaterThan(0)
+  })
+  it('spineWarnings fires below 3mm of spine and stays quiet above', () => {
+    expect(spineWarnings(8, 'standard').length).toBe(2) // 4 leaves * 0.10 = 0.4mm
+    expect(spineWarnings(24, 'standard').length).toBe(2) // 1.2mm
+    expect(spineWarnings(60, 'standard')).toEqual([]) // 3.0mm
+    expect(spineWarnings(200, 'thick')).toEqual([])
   })
   it('add unit: saddle adds 4, perfect adds 1', () => {
     expect(addUnit('saddle')).toBe(4)
@@ -541,5 +560,117 @@ describe('web export', () => {
     // in the DOM the right page (index 2) comes before the left page (index 1)
     expect(html.indexOf('みぎ')).toBeLessThan(html.indexOf('ひだり'))
     expect(html).toContain("var nextKey = 'ArrowLeft'")
+  })
+})
+
+describe('v0.5.0 illustrator-style helpers', () => {
+  const el = (patch: Partial<El>): El => ({ id: Math.random().toString(36).slice(2), type: 'rect', x: 0, y: 0, w: 10, h: 10, rotation: 0, ...patch })
+  it('selectionBox covers all elements', () => {
+    expect(selectionBox([el({ x: 10, y: 5, w: 20, h: 10 }), el({ x: 0, y: 20, w: 5, h: 5 })])).toEqual({ x: 0, y: 5, w: 30, h: 20 })
+    expect(selectionBox([])).toBeNull()
+  })
+  it('distributePatches equalizes gaps horizontally and keeps first/last', () => {
+    const a = el({ x: 0, w: 10 }); const b = el({ x: 15, w: 10 }); const c = el({ x: 60, w: 10 })
+    const m = distributePatches([c, a, b], 'h')
+    expect(m.get(a.id)).toEqual({ x: 0 })
+    expect(m.get(b.id)).toEqual({ x: 30 }) // gap = (70-30)/2 = 20 -> 0+10+20=30
+    expect(m.get(c.id)).toEqual({ x: 60 })
+  })
+  it('distributePatches works vertically and ignores fewer than 3', () => {
+    const a = el({ y: 0, h: 10 }); const b = el({ y: 12, h: 10 }); const c = el({ y: 40, h: 10 })
+    const m = distributePatches([a, b, c], 'v')
+    expect(m.get(b.id)).toEqual({ y: 20 })
+    expect(distributePatches([a, b], 'v').size).toBe(0)
+  })
+  it('parseUnitValue interprets units per field kind', () => {
+    expect(parseUnitValue('12mm', 'mm')).toBe(12)
+    expect(parseUnitValue('72pt', 'mm')).toBe(25.4)
+    expect(parseUnitValue('25.4mm', 'pt')).toBe(72)
+    expect(parseUnitValue('1cm', 'mm')).toBe(10)
+    expect(parseUnitValue('45°', 'deg')).toBe(45)
+    expect(parseUnitValue('50%', 'percent')).toBe(50)
+    expect(parseUnitValue('33', 'mm')).toBe(33)
+    expect(parseUnitValue('abc', 'mm')).toBeNull()
+    expect(parseUnitValue('', 'mm')).toBeNull()
+  })
+  it('shadowFilter and flipTransform produce CSS', () => {
+    expect(shadowFilter({ dx: 1, dy: 2, blur: 3, opacity: 40 }, 2)).toBe('drop-shadow(2px 4px 6px rgba(0,0,0,0.4))')
+    expect(shadowFilter(undefined, 2)).toBeUndefined()
+    expect(flipTransform({ flipH: true })).toBe('scale(-1, 1)')
+    expect(flipTransform({ flipV: true })).toBe('scale(1, -1)')
+    expect(flipTransform({})).toBeUndefined()
+  })
+  it('resolvePageElements drops hidden elements but keeps visible ones', () => {
+    const page: Page = { id: 'p', elements: [el({}), el({ hidden: true })] }
+    const out = resolvePageElements(page, [], 1, 3)
+    expect(out.length).toBe(1)
+  })
+  it('buildViewerHtml reproduces opacity, shadow, stroke and flip', () => {
+    const html = buildViewerHtml({
+      title: 't', widthMm: 100, heightMm: 100, bindingSide: 'left',
+      pages: [[
+        el({ type: 'rect', fill: '#ff0000', opacity: 50, stroke: '#0000ff', strokeWidthPt: 3, dashed: true, shadow: { dx: 1, dy: 1, blur: 2, opacity: 30 } }),
+        el({ type: 'text', text: 'ab', flipH: true, underline: true, fontWeight: 300, align: 'center' }),
+      ]],
+    })
+    expect(html).toContain('opacity:0.5')
+    expect(html).toContain('drop-shadow(')
+    expect(html).toContain('dashed')
+    expect(html).toContain('scale(-1, 1)')
+    expect(html).toContain('text-decoration:underline')
+    expect(html).toContain('font-weight:300')
+    expect(html).toContain('text-align:center')
+  })
+  it('effFontWeight prefers explicit weight over bold', () => {
+    expect(effFontWeight(el({ type: 'text', bold: true }))).toBe(700)
+    expect(effFontWeight(el({ type: 'text', fontWeight: 300, bold: true }))).toBe(300)
+    expect(effFontWeight(el({ type: 'text' }))).toBe(400)
+  })
+  it('effectiveDpi and imageScalePct', () => {
+    expect(effectiveDpi(1200, 101.6)).toBe(300) // 1200px over 4 inches
+    expect(effectiveDpi(undefined, 100)).toBeNull()
+    expect(imageScalePct(el({ type: 'image', w: 50, baseW: 100 }))).toBe(50)
+    expect(imageScalePct(el({ type: 'image', w: 80 }))).toBe(100)
+  })
+})
+
+describe('per-range tracking spans', () => {
+  it('applyTrackingSpan sets a range and splits existing spans', () => {
+    const s1 = applyTrackingSpan(undefined, 2, 5, 200)
+    expect(s1).toEqual([{ start: 2, end: 5, tracking: 200 }])
+    const s2 = applyTrackingSpan(s1, 4, 8, 300)
+    expect(s2).toEqual([
+      { start: 2, end: 4, tracking: 200 },
+      { start: 4, end: 8, tracking: 300 },
+    ])
+    const s3 = applyTrackingSpan(s2, 3, 6, 200)
+    expect(s3).toEqual([
+      { start: 2, end: 6, tracking: 200 },
+      { start: 6, end: 8, tracking: 300 },
+    ])
+  })
+  it('trackingSegments mixes base and span values', () => {
+    const segs = trackingSegments('abcdef', 0, [{ start: 2, end: 4, tracking: 250 }])
+    expect(segs).toEqual([
+      { text: 'ab', tracking: 0 },
+      { text: 'cd', tracking: 250 },
+      { text: 'ef', tracking: 0 },
+    ])
+  })
+  it('adjustSpansForTextChange shifts spans after an insertion before them', () => {
+    const out = adjustSpansForTextChange([{ start: 4, end: 6, tracking: 100 }], 'abcdef', 'abXcdef')
+    expect(out).toEqual([{ start: 5, end: 7, tracking: 100 }])
+  })
+  it('adjustSpansForTextChange clips spans on deletion', () => {
+    const out = adjustSpansForTextChange([{ start: 1, end: 5, tracking: 100 }], 'abcdef', 'abf')
+    expect(out).toEqual([{ start: 1, end: 2, tracking: 100 }])
+  })
+  it('buildViewerHtml reproduces per-range tracking', () => {
+    const html = buildViewerHtml({
+      title: 't', widthMm: 100, heightMm: 100, bindingSide: 'left',
+      pages: [[{ id: 'x', type: 'text', x: 0, y: 0, w: 50, h: 10, rotation: 0, text: 'abcdef', tracking: 0, spans: [{ start: 2, end: 4, tracking: 250 }] }]],
+    })
+    expect(html).toContain('letter-spacing:0.25em')
+    expect(html).toContain('>cd</span>')
   })
 })

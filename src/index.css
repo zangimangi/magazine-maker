@@ -120,7 +120,16 @@ h3 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
 .page-shell { position: relative; flex: none; }
 .bleed-box { position: absolute; inset: 0; border: 1px dashed #e06565; pointer-events: none; }
 .page { position: absolute; background: #fff; box-shadow: 0 2px 14px rgba(0,0,0,0.45); overflow: hidden; }
-.margin-box { position: absolute; border: 1px dashed #8fb0f5; pointer-events: none; }
+/* Safety margin: fine, pale, widely-spaced dashes (Illustrator-guide-like).
+   Drawn with 1px gradient edges so the weight stays 1px at any zoom, while
+   the red dashed bleed frame and the gutter line stay distinguishable. */
+.margin-box { position: absolute; pointer-events: none; opacity: 0.75;
+  background:
+    repeating-linear-gradient(to right, rgba(110, 150, 230, 0.5) 0 6px, transparent 6px 12px) top left / 100% 1px no-repeat,
+    repeating-linear-gradient(to right, rgba(110, 150, 230, 0.5) 0 6px, transparent 6px 12px) bottom left / 100% 1px no-repeat,
+    repeating-linear-gradient(to bottom, rgba(110, 150, 230, 0.5) 0 6px, transparent 6px 12px) left top / 1px 100% no-repeat,
+    repeating-linear-gradient(to bottom, rgba(110, 150, 230, 0.5) 0 6px, transparent 6px 12px) right top / 1px 100% no-repeat;
+}
 .el { position: absolute; cursor: move; user-select: none; touch-action: none; }
 .el img { width: 100%; height: 100%; object-fit: cover; display: block; pointer-events: none; }
 .el .shape { width: 100%; height: 100%; pointer-events: none; }
@@ -217,3 +226,41 @@ h3 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
   .title-input { min-width: 80px; width: 110px; }
   .control-context { order: 3; flex-basis: 100%; }
 }
+
+/* ---- v0.5.0 Illustrator-style additions ---- */
+.sel-box { position: absolute; border: 1px solid #4a90d9; pointer-events: none; z-index: 30; }
+.sel-box .handle { pointer-events: auto; }
+.marquee { position: absolute; border: 1px dashed rgba(74, 144, 217, 0.9); background: rgba(74, 144, 217, 0.08); pointer-events: none; z-index: 31; }
+.guide-label { position: absolute; font-size: 9px; line-height: 1; color: #d6336c; background: rgba(255,255,255,0.85); padding: 1px 3px; border-radius: 2px; pointer-events: none; white-space: nowrap; z-index: 32; }
+.guide-label.v { left: 3px; top: 2px; }
+.guide-label.h { top: 3px; left: 2px; }
+.guide-label.cross { transform: translate(4px, 4px); }
+.fs-wrap { display: inline-flex; align-items: flex-start; gap: 2px; position: relative; }
+.fs-swatch { position: relative; width: 26px; height: 26px; border: 1px solid #c9ccd4; border-radius: 3px; overflow: hidden; display: inline-block; background: #fff; }
+.fs-swatch input[type="color"] { position: absolute; inset: -6px; width: 60px; height: 60px; padding: 0; border: none; cursor: pointer; }
+.fs-swatch.stroke { margin-left: -8px; margin-top: 8px; background: #fff; }
+.fs-swatch.stroke.line { margin-left: 0; margin-top: 0; }
+.fs-swatch .fs-none { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #d64545; font-weight: 700; pointer-events: none; background: rgba(255,255,255,0.75); }
+.fs-clear { font-size: 10px; padding: 2px 4px; }
+.fs-wrap.compact .fs-swatch { width: 20px; height: 20px; }
+.ctx-field.check-inline { flex-direction: row; align-items: center; gap: 4px; }
+.zoom-overlay { position: absolute; inset: 0; z-index: 40; cursor: zoom-in; }
+.canvas-grid { position: relative; }
+.zoom-rect { position: absolute; border: 1px solid #4a90d9; background: rgba(74, 144, 217, 0.08); pointer-events: none; }
+.layer-row.is-hidden .layer-name { opacity: 0.45; }
+.layer-btns .lock-on { color: #d6336c; }
+.el.iso-dim { opacity: 0.25 !important; }
+.el.user-locked { outline: none; }
+.master-strip.iso { background: #fdf3e3; }
+.img-meta { margin: 0 0 8px; font-size: 12px; }
+.img-meta > div { display: flex; gap: 8px; padding: 2px 0; }
+.img-meta dt { color: #777; min-width: 76px; }
+.img-meta dd { margin: 0; word-break: break-all; }
+.ctx-toggle.wide { min-width: 26px; padding: 0 5px; }
+.ctx-toggle:disabled { opacity: 0.4; }
+.confirm-box { background: #fff; border-radius: 8px; padding: 20px 22px; max-width: 400px; width: 100%; box-shadow: 0 8px 32px rgba(0,0,0,0.35); }
+.confirm-box h3 { margin: 0 0 10px; font-size: 15px; }
+.confirm-box p { margin: 4px 0; font-size: 13px; color: #444; }
+.confirm-box .danger-text { color: #c92a2a; font-weight: 600; }
+.confirm-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.danger-btn { background: #c92a2a; color: #fff; border: 1px solid #c92a2a; border-radius: 4px; padding: 6px 14px; cursor: pointer; font-size: 13px; }

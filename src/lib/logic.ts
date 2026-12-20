@@ -1,4 +1,4 @@
-import type { Binding, BindingSide, El, MaskSpec, MasterPage, Orientation, Page, Project, WarpKind } from '../types'
+import type { Binding, BindingSide, El, MaskSpec, MasterPage, Orientation, Page, Project, ShadowSpec, TrackingSpan, WarpKind } from '../types'
 
 export const BLEED_MM = 3
 export const CUSTOM_MIN_MM = 50
@@ -58,7 +58,20 @@ export interface PageRule {
 export function pageRule(binding: Binding): PageRule {
   return binding === 'saddle'
     ? { min: 8, max: 64, multiple: 4 }
-    : { min: 24, max: 200, multiple: 1 }
+    : { min: 1, max: 200, multiple: 1 } // perfect binding: no minimum (§6, v0.5.0); thin books warn via spineWarnings instead
+}
+
+/**
+ * Non-blocking warnings for very thin perfect-bound books: below roughly
+ * 3mm of spine, spine text may not fit and the glue binding gets weak.
+ */
+export function spineWarnings(pageCount: number, paperId: string): string[] {
+  const spine = spineWidthMm(pageCount, paperId)
+  if (spine >= 3) return []
+  return [
+    `背幅が ${spine}mm と薄いため、背表紙に文字が入らない可能性があります`,
+    '背幅が薄いため、糊付けが弱くなります',
+  ]
 }
 
 export function validatePageCount(binding: Binding, count: number): string[] {
@@ -330,14 +343,219 @@ export function resolvePageElements(page: Page, masters: MasterPage[] | undefine
   const master = masterById(masters, page.masterId)
   const numText = totalPages === undefined ? String(pageIndex + 1) : pageNumText(pageIndex, totalPages)
   const base: El[] = master
-    ? master.elements.flatMap((e) => {
+    ? master.elements.filter((e) => !e.hidden).flatMap((e) => {
         if (e.type === 'pagenum') {
           return numText === null ? [] : [{ ...e, locked: true, text: numText }]
         }
         return [{ ...e, locked: true }]
       })
     : []
-  return [...base, ...page.elements.map((e) => ({ ...e }))]
+  return [...base, ...page.elements.filter((e) => !e.hidden).map((e) => ({ ...e }))]
+}
+
+// ---- Illustrator-style helpers (v0.5.0) ----
+
+export interface Box {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/** Axis-aligned bounding box covering all given elements (unrotated boxes), or null when empty. */
+export function selectionBox(els: El[]): Box | null {
+  if (els.length === 0) return null
+  const x1 = Math.min(...els.map((e) => e.x))
+  const y1 = Math.min(...els.map((e) => e.y))
+  const x2 = Math.max(...els.map((e) => e.x + e.w))
+  const y2 = Math.max(...els.map((e) => e.y + e.h))
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 }
+}
+
+/**
+ * Equal-gap distribution (Illustrator's distribute spacing): the first and
+ * last elements (by position along the axis) stay put and the gaps between
+ * neighbouring boxes become equal. Returns a patch per element id; fewer
+ * than 3 elements yields an empty map.
+ */
+export function distributePatches(els: El[], axis: 'h' | 'v'): Map<string, Partial<El>> {
+  const out = new Map<string, Partial<El>>()
+  if (els.length < 3) return out
+  const pos = (e: El) => (axis === 'h' ? e.x : e.y)
+  const size = (e: El) => (axis === 'h' ? e.w : e.h)
+  const sorted = [...els].sort((a, b) => pos(a) - pos(b))
+  const first = sorted[0]
+  const last = sorted[sorted.length - 1]
+  const span = pos(last) + size(last) - pos(first)
+  const totalSize = sorted.reduce((sum, e) => sum + size(e), 0)
+  const gap = (span - totalSize) / (sorted.length - 1)
+  let cursor = pos(first)
+  for (const e of sorted) {
+    const p = Math.round(cursor * 100) / 100
+    out.set(e.id, axis === 'h' ? { x: p } : { y: p })
+    cursor += size(e) + gap
+  }
+  return out
+}
+
+export type UnitKind = 'mm' | 'pt' | 'deg' | 'percent'
+
+/**
+ * Parse a unit-suffixed value the way Illustrator fields accept it:
+ * "12mm", "10pt", "1.5cm", "45deg", "45°", "50%", or a bare number in the
+ * field's own unit. Returns the value expressed in the field's unit, or null
+ * when the input cannot be parsed.
+ */
+export function parseUnitValue(input: string, kind: UnitKind): number | null {
+  const m = /^\s*(-?\d+(?:\.\d+)?)\s*(mm|cm|pt|deg|°|%)?\s*$/i.exec(input)
+  if (!m) return null
+  const v = Number(m[1])
+  if (!Number.isFinite(v)) return null
+  const unit = (m[2] ?? '').toLowerCase()
+  if (kind === 'mm') {
+    if (unit === 'pt') return Math.round(ptToMm(v) * 100) / 100
+    if (unit === 'cm') return Math.round(v * 1000) / 100
+    return v
+  }
+  if (kind === 'pt') {
+    if (unit === 'mm') return Math.round(mmToPt(v) * 100) / 100
+    if (unit === 'cm') return Math.round(mmToPt(v * 10) * 100) / 100
+    return v
+  }
+  return v
+}
+
+/** CSS filter string for a drop shadow; `scale` converts mm to the target unit (px per mm). */
+export function shadowFilter(shadow: ShadowSpec | undefined, scale: number, unit = 'px'): string | undefined {
+  if (!shadow) return undefined
+  const a = Math.min(100, Math.max(0, shadow.opacity)) / 100
+  const f = (mm: number) => Math.round(mm * scale * 100) / 100
+  return `drop-shadow(${f(shadow.dx)}${unit} ${f(shadow.dy)}${unit} ${f(shadow.blur)}${unit} rgba(0,0,0,${a}))`
+}
+
+/** CSS transform for horizontal/vertical flips, or undefined when not flipped. */
+export function flipTransform(el: Pick<El, 'flipH' | 'flipV'>): string | undefined {
+  if (!el.flipH && !el.flipV) return undefined
+  return `scale(${el.flipH ? -1 : 1}, ${el.flipV ? -1 : 1})`
+}
+
+/** Effective stroke width (pt) for a line element: explicit value or the 2pt default. */
+export function lineWidthPt(el: El): number {
+  return el.strokeWidthPt && el.strokeWidthPt > 0 ? el.strokeWidthPt : 2
+}
+
+/** Effective font weight (v0.5.0): explicit fontWeight wins, else bold ? 700 : 400. */
+export function effFontWeight(el: El): number {
+  return el.fontWeight ?? (el.bold ? 700 : 400)
+}
+
+/** Effective resolution (dpi) of an image at its placed size. Null when unknown. */
+export function effectiveDpi(natPx: number | undefined, sizeMm: number): number | null {
+  if (!natPx || sizeMm <= 0) return null
+  return Math.round(natPx / (sizeMm / 25.4))
+}
+
+/** Scale percent of an image relative to its 100% placed size (baseW/baseH). */
+export function imageScalePct(el: El): number {
+  const base = el.baseW && el.baseW > 0 ? el.baseW : el.w
+  if (base <= 0) return 100
+  return Math.round((el.w / base) * 1000) / 10
+}
+
+// ---- per-range tracking spans (v0.5.0) ----
+
+function normalizeSpans(spans: TrackingSpan[]): TrackingSpan[] {
+  const sorted = spans
+    .filter((s) => s.end > s.start)
+    .sort((a, b) => a.start - b.start)
+  const out: TrackingSpan[] = []
+  for (const s of sorted) {
+    const prev = out[out.length - 1]
+    if (prev && prev.tracking === s.tracking && s.start <= prev.end) {
+      prev.end = Math.max(prev.end, s.end)
+    } else if (!prev || s.start >= prev.end) {
+      out.push({ ...s })
+    } else {
+      // Overlap with a different value: the later span wins on the overlap.
+      prev.end = s.start
+      if (prev.end <= prev.start) out.pop()
+      out.push({ ...s })
+    }
+  }
+  return out.filter((s) => s.end > s.start)
+}
+
+/**
+ * Set the tracking of the character range [start, end), replacing any
+ * existing span coverage there. Other ranges keep their values.
+ */
+export function applyTrackingSpan(spans: TrackingSpan[] | undefined, start: number, end: number, tracking: number): TrackingSpan[] {
+  if (end <= start) return normalizeSpans(spans ?? [])
+  const kept: TrackingSpan[] = []
+  for (const s of spans ?? []) {
+    if (s.end <= start || s.start >= end) { kept.push({ ...s }); continue }
+    if (s.start < start) kept.push({ start: s.start, end: start, tracking: s.tracking })
+    if (s.end > end) kept.push({ start: end, end: s.end, tracking: s.tracking })
+  }
+  kept.push({ start, end, tracking })
+  return normalizeSpans(kept)
+}
+
+/** Split text into runs of uniform tracking: element-wide value plus span overrides. */
+export function trackingSegments(text: string, baseTracking: number, spans: TrackingSpan[] | undefined): { text: string; tracking: number }[] {
+  if (!text) return []
+  if (!spans || spans.length === 0) return [{ text, tracking: baseTracking }]
+  const out: { text: string; tracking: number }[] = []
+  const push = (t: string, tracking: number) => {
+    if (!t) return
+    const prev = out[out.length - 1]
+    if (prev && prev.tracking === tracking) prev.text += t
+    else out.push({ text: t, tracking })
+  }
+  let cursor = 0
+  for (const s of [...spans].sort((a, b) => a.start - b.start)) {
+    const start = Math.max(s.start, cursor)
+    const end = Math.min(s.end, text.length)
+    if (start > cursor) push(text.slice(cursor, start), baseTracking)
+    if (end > start) { push(text.slice(start, end), s.tracking); cursor = end }
+  }
+  if (cursor < text.length) push(text.slice(cursor), baseTracking)
+  return out
+}
+
+/**
+ * Re-map spans after the text changed, using the common prefix/suffix diff:
+ * characters inserted at the diff point join a span only when inserted
+ * strictly inside it; deleted characters clip the spans they belonged to.
+ */
+export function adjustSpansForTextChange(spans: TrackingSpan[] | undefined, oldText: string, newText: string): TrackingSpan[] {
+  if (!spans || spans.length === 0) return []
+  let prefix = 0
+  const maxPrefix = Math.min(oldText.length, newText.length)
+  while (prefix < maxPrefix && oldText[prefix] === newText[prefix]) prefix++
+  let suffix = 0
+  while (
+    suffix < Math.min(oldText.length - prefix, newText.length - prefix) &&
+    oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]
+  ) suffix++
+  const removed = oldText.length - prefix - suffix
+  const inserted = newText.length - prefix - suffix
+  const delta = inserted - removed
+  const delEnd = prefix + removed
+  const out: TrackingSpan[] = []
+  for (const s of spans) {
+    if (s.end <= prefix) { out.push({ ...s }); continue }
+    if (s.start >= delEnd) { out.push({ start: s.start + delta, end: s.end + delta, tracking: s.tracking }); continue }
+    // Overlapping the changed region: keep the parts outside it.
+    if (s.start < prefix) out.push({ start: s.start, end: prefix, tracking: s.tracking })
+    if (s.end > delEnd) out.push({ start: prefix + inserted, end: s.end + delta, tracking: s.tracking })
+    else if (inserted > 0 && s.start < prefix) {
+      // Text inserted at the end edge of a span extends it (typing continues the run).
+      const last = out[out.length - 1]
+      if (last && last.end === prefix && last.tracking === s.tracking) last.end = prefix + inserted
+    }
+  }
+  return normalizeSpans(out).map((s) => ({ ...s, end: Math.min(s.end, newText.length) })).filter((s) => s.end > s.start)
 }
 
 // ---- web export ----
@@ -470,7 +688,20 @@ export interface ViewerInput {
 
 function viewerElHtml(el: El, pageW: number, pageH: number): string {
   const pct = (v: number, total: number) => `${((v / total) * 100).toFixed(4)}%`
-  const base = `position:absolute;left:${pct(el.x, pageW)};top:${pct(el.y, pageH)};width:${pct(el.w, pageW)};height:${el.type === 'line' ? '2px' : pct(el.h, pageH)};transform:rotate(${el.rotation}deg);`
+  const lineH = pct(ptToMm(lineWidthPt(el)), pageH)
+  const base = `position:absolute;left:${pct(el.x, pageW)};top:${pct(el.y, pageH)};width:${pct(el.w, pageW)};height:${el.type === 'line' ? lineH : pct(el.h, pageH)};transform:rotate(${el.rotation}deg);`
+  // v0.5.0: opacity, drop shadow (cqw = 1% of the page width), flip.
+  const cqwPerMm = 100 / pageW
+  const fx = [
+    el.opacity !== undefined && el.opacity < 100 ? `opacity:${el.opacity / 100}` : '',
+    el.shadow ? `filter:${shadowFilter(el.shadow, cqwPerMm, 'cqw')}` : '',
+  ].filter(Boolean).join(';')
+  const fxStyle = fx ? `${fx};` : ''
+  const flip = flipTransform(el)
+  const flipStyle = flip ? `transform:${flip};` : ''
+  const strokeCss = (el.strokeWidthPt ?? 0) > 0
+    ? `border:${((ptToMm(el.strokeWidthPt!) / pageW) * 100).toFixed(3)}cqw ${el.dashed ? 'dashed' : 'solid'} ${el.stroke ?? '#222222'};box-sizing:border-box;`
+    : ''
   switch (el.type) {
     case 'image': {
       if (!el.src) return ''
@@ -480,24 +711,58 @@ function viewerElHtml(el: El, pageW: number, pageH: number): string {
       const transform = hasTransform
         ? `transform:translate(${f2(((el.imgX ?? 0) / Math.max(el.w, 0.01)) * 100)}%,${f2(((el.imgY ?? 0) / Math.max(el.h, 0.01)) * 100)}%) scale(${scale});`
         : ''
-      return `<div style="${base}${clip}overflow:hidden"><img src="${el.src}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;${transform}"></div>`
+      return `<div style="${base}${fxStyle}"><div style="width:100%;height:100%;${clip}overflow:hidden;${flipStyle}"><img src="${el.src}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;${transform}"></div></div>`
     }
     case 'rect':
-      return `<div style="${base}background:${el.fill ?? '#ccc'}"></div>`
+      return `<div style="${base}${fxStyle}background:${el.noFill ? 'transparent' : el.fill ?? '#ccc'};${strokeCss}"></div>`
     case 'ellipse':
-      return `<div style="${base}background:${el.fill ?? '#ccc'};border-radius:50%"></div>`
-    case 'line':
-      return `<div style="${base}background:${el.stroke ?? '#222'}"></div>`
+      return `<div style="${base}${fxStyle}background:${el.noFill ? 'transparent' : el.fill ?? '#ccc'};border-radius:50%;${strokeCss}"></div>`
+    case 'line': {
+      const bg = el.dashed
+        ? `background:repeating-linear-gradient(90deg, ${el.stroke ?? '#222'} 0 6px, transparent 6px 11px)`
+        : `background:${el.stroke ?? '#222'}`
+      return `<div style="${base}${fxStyle}${bg}"></div>`
+    }
     case 'text':
     case 'pagenum': {
       if (el.type === 'text' && el.warp) {
         const d = warpPath(el.warp.kind, el.warp.strength, el.w, el.h)
         const fs = ptToMm(el.fontSizePt ?? 14).toFixed(3)
         const pid = `wp-${el.id.replace(/[^a-zA-Z0-9_-]/g, '')}`
-        return `<div style="${base}"><svg viewBox="0 0 ${el.w} ${el.h}" width="100%" height="100%" style="display:block;overflow:visible"><defs><path id="${pid}" d="${d}" fill="none"></path></defs><text font-size="${fs}" font-weight="${el.bold ? 700 : 400}" fill="${el.color ?? '#222'}" style="font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em"><textPath href="#${pid}" startOffset="50%" text-anchor="middle">${escapeHtml(el.text ?? '')}</textPath></text></svg></div>`
+        const wStroke = (el.textStrokePt ?? 0) > 0 ? ` stroke="${el.textStrokeColor ?? el.color ?? '#222'}" stroke-width="${ptToMm(el.textStrokePt!).toFixed(3)}" style="paint-order:stroke"` : ''
+        const wShift = el.baselineShiftPt ? ` transform="translate(0 ${(-ptToMm(el.baselineShiftPt)).toFixed(3)})"` : ''
+        return `<div style="${base}${fxStyle}"><svg viewBox="0 0 ${el.w} ${el.h}" width="100%" height="100%" style="display:block;overflow:visible"><defs><path id="${pid}" d="${d}" fill="none"></path></defs><text font-size="${fs}" font-weight="${effFontWeight(el)}" fill="${el.color ?? '#222'}"${wStroke}${wShift} style="font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em"><textPath href="#${pid}" startOffset="50%" text-anchor="middle">${escapeHtml(el.text ?? '')}</textPath></text></svg></div>`
       }
       const fsCqw = ((ptToMm(el.fontSizePt ?? 14) / pageW) * 100).toFixed(3)
-      return `<div style="${base}font-size:${fsCqw}cqw;font-weight:${el.bold ? 700 : 400};color:${el.color ?? '#222'};font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em;line-height:${el.lineHeight ?? DEFAULT_LINE_HEIGHT};white-space:pre-wrap;word-break:break-word;overflow:hidden">${escapeHtml(el.text ?? '')}</div>`
+      // Lines (paragraphs) built from tracking segments; \n separates lines.
+      const segs = el.type === 'text'
+        ? trackingSegments(el.text ?? '', el.tracking ?? 0, el.spans)
+        : [{ text: el.text ?? '', tracking: el.tracking ?? 0 }]
+      const lines: { text: string; tracking: number }[][] = [[]]
+      for (const seg of segs) {
+        const parts = seg.text.split('\n')
+        parts.forEach((part, i) => {
+          if (i > 0) lines.push([])
+          if (part) lines[lines.length - 1].push({ text: part, tracking: seg.tracking })
+        })
+      }
+      const gapCqw = (((ptToMm((el.spaceBeforePt ?? 0) + (el.spaceAfterPt ?? 0))) / pageW) * 100).toFixed(3)
+      const body = lines
+        .map((line, i) => {
+          const inner = line.map((seg) => `<span style="letter-spacing:${trackingEm(seg.tracking)}em">${escapeHtml(seg.text)}</span>`).join('') || '<br>'
+          return `<div${i > 0 && Number(gapCqw) > 0 ? ` style="margin-top:${gapCqw}cqw"` : ''}>${inner}</div>`
+        })
+        .join('')
+      const deco = [el.underline ? 'underline' : '', el.strikethrough ? 'line-through' : ''].filter(Boolean).join(' ')
+      const tStroke = (el.textStrokePt ?? 0) > 0 ? `-webkit-text-stroke:${((ptToMm(el.textStrokePt!) / pageW) * 100).toFixed(3)}cqw ${el.textStrokeColor ?? el.color ?? '#222'};` : ''
+      const pads = `${el.indentLeftMm ? `padding-left:${((el.indentLeftMm / pageW) * 100).toFixed(3)}%;` : ''}${el.indentRightMm ? `padding-right:${((el.indentRightMm / pageW) * 100).toFixed(3)}%;` : ''}`
+      const innerFx = [
+        (el.hScale ?? 100) !== 100 || (el.vScale ?? 100) !== 100 ? `transform:scale(${(el.hScale ?? 100) / 100},${(el.vScale ?? 100) / 100});transform-origin:left top;` : '',
+        el.baselineMode ? `font-size:65%;position:relative;top:${el.baselineMode === 'super' ? '-0.35em' : '0.2em'};` : '',
+        el.baselineShiftPt ? `position:relative;top:${((-ptToMm(el.baselineShiftPt) / pageW) * 100).toFixed(3)}cqw;` : '',
+      ].join('')
+      const wrapped = innerFx ? `<div style="${innerFx}">${body}</div>` : body
+      return `<div style="${base}${fxStyle}font-size:${fsCqw}cqw;font-weight:${effFontWeight(el)};color:${el.color ?? '#222'};font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em;line-height:${el.lineHeight ?? DEFAULT_LINE_HEIGHT};text-align:${el.align ?? 'left'};${deco ? `text-decoration:${deco};` : ''}${tStroke}white-space:pre-wrap;word-break:break-word;overflow:hidden;box-sizing:border-box;${pads}${flipStyle}">${wrapped}</div>`
     }
   }
 }

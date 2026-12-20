@@ -18,6 +18,25 @@ export interface MaskSpec {
   radiusMm?: number
 }
 
+/** Drop shadow (v0.5.0). Offsets/blur in mm, opacity in percent. Absent = no shadow. */
+export interface ShadowSpec {
+  dx: number
+  dy: number
+  blur: number
+  opacity: number
+}
+
+/**
+ * Per-range tracking override (v0.5.0): characters in [start, end) of the
+ * element's text use `tracking` (1/1000 em) instead of the element-wide
+ * tracking. Ranges are non-overlapping and sorted.
+ */
+export interface TrackingSpan {
+  start: number
+  end: number
+  tracking: number
+}
+
 export interface El {
   id: string
   type: ElType
@@ -33,6 +52,25 @@ export interface El {
   color?: string
   fill?: string
   stroke?: string
+  /** Opacity in percent, 0..100 (v0.5.0). Absent = 100. */
+  opacity?: number
+  /** Hidden from canvas and exports (v0.5.0). Absent = visible. */
+  hidden?: boolean
+  /** Locked by the user from the layers panel (v0.5.0). Distinct from the render-only `locked`. */
+  userLocked?: boolean
+  /** Group membership (v0.5.0): elements sharing a groupId move/transform as one unit. */
+  groupId?: string
+  /** Horizontal / vertical flip (v0.5.0). Absent = not flipped. */
+  flipH?: boolean
+  flipV?: boolean
+  /** Stroke width in pt for rect/ellipse/line (v0.5.0). Absent/0 = no stroke (line defaults to 2pt). */
+  strokeWidthPt?: number
+  /** Dashed stroke (v0.5.0). Absent = solid. */
+  dashed?: boolean
+  /** No fill for rect/ellipse (v0.5.0). Absent = filled with `fill`. */
+  noFill?: boolean
+  /** Drop shadow (v0.5.0). Absent = none. */
+  shadow?: ShadowSpec
   /** Text warp (v0.3.0). Only used by text elements. */
   warp?: WarpSpec
   /** Font id from FONT_OPTIONS (v0.3.0). Absent = default sans. Text/pagenum only. */
@@ -43,6 +81,37 @@ export interface El {
   lineHeight?: number
   /** Photo mask (v0.3.0). Only used by image elements. */
   mask?: MaskSpec
+  /** Per-range tracking spans (v0.5.0). Text only; warped text uses element-wide tracking only. */
+  spans?: TrackingSpan[]
+  /** Font weight, 100..900 (v0.5.0, §3.14). Absent = bold ? 700 : 400. */
+  fontWeight?: number
+  /** Baseline shift in pt (v0.5.0). Positive raises the text. Absent = 0. */
+  baselineShiftPt?: number
+  /** Horizontal / vertical character scale in percent (v0.5.0). Absent = 100. */
+  hScale?: number
+  vScale?: number
+  /** Underline / strikethrough (v0.5.0). */
+  underline?: boolean
+  strikethrough?: boolean
+  /** Superscript / subscript (v0.5.0). Absent = normal baseline. */
+  baselineMode?: 'super' | 'sub'
+  /** Character outline stroke width in pt, and its color (v0.5.0). Absent/0 = no stroke. */
+  textStrokePt?: number
+  textStrokeColor?: string
+  /** Paragraph alignment (v0.5.0). Absent = 'left'. */
+  align?: 'left' | 'center' | 'right' | 'justify'
+  /** Paragraph indents in mm, and space before/after in pt (v0.5.0). Absent = 0. */
+  indentLeftMm?: number
+  indentRightMm?: number
+  spaceBeforePt?: number
+  spaceAfterPt?: number
+  /** Image source file name and natural pixel size (v0.5.0, display-only metadata). */
+  fileName?: string
+  natW?: number
+  natH?: number
+  /** Placed size (mm) that counts as 100% scale for an image (v0.5.0). Absent = current size. */
+  baseW?: number
+  baseH?: number
   /** Image offset/scale inside its frame or mask, in mm / ratio (v0.3.0). Defaults 0 / 0 / 1. */
   imgX?: number
   imgY?: number
