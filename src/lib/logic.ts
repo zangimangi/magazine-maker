@@ -245,6 +245,32 @@ export function guideLocalTargets(guides: number[], originMm: number, sizeMm: nu
   return guides.map((g) => Math.round((g - originMm) * 100) / 100).filter((v) => v >= 0 && v <= sizeMm)
 }
 
+// ---- cover preview ----
+
+export interface CoverPanel {
+  face: 'back' | 'spine' | 'front'
+  /** Index into project.pages whose design fills this panel, or null for the spine. */
+  pageIndex: number | null
+}
+
+/**
+ * Panels of the cover preview, left to right: back cover, spine, front cover.
+ * The front cover (page 1) is the right panel and the back cover (last page)
+ * is the left panel, for both binding sides: for left-bound books this is the
+ * unfolded outside of the cover sheet, and for right-bound books it matches
+ * the reading direction — the cover is the first surface, on the right, just
+ * as the editor shows right-bound spreads with earlier pages on the right.
+ * Saddle-stitched books have no spine panel.
+ */
+export function coverPanels(binding: Binding, pageCount: number): CoverPanel[] {
+  const panels: CoverPanel[] = [
+    { face: 'back', pageIndex: Math.max(0, pageCount - 1) },
+    { face: 'spine', pageIndex: null },
+    { face: 'front', pageIndex: 0 },
+  ]
+  return binding === 'perfect' ? panels : panels.filter((p) => p.face !== 'spine')
+}
+
 // ---- master (parent) pages ----
 
 /** Fill in fields added after v0.2.0 so older saved projects load unchanged in shape. */

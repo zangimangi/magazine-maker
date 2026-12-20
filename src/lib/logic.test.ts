@@ -11,6 +11,7 @@ import {
   applyOrientation,
   clampCustomSize,
   spreadIndices,
+  coverPanels,
   CSS_PX_PER_MM,
   snapTargets,
   snapMove,
@@ -207,6 +208,32 @@ describe('spread indices', () => {
   it('clamps out-of-range current pages', () => {
     expect(spreadIndices(99, 16)).toEqual([15])
     expect(spreadIndices(0, 0)).toEqual([])
+  })
+})
+
+describe('cover panels', () => {
+  it('perfect binding: back cover (last page), spine, front cover (page 1), left to right', () => {
+    const panels = coverPanels('perfect', 24)
+    expect(panels.map((p) => p.face)).toEqual(['back', 'spine', 'front'])
+    expect(panels[0].pageIndex).toBe(23)
+    expect(panels[1].pageIndex).toBeNull()
+    expect(panels[2].pageIndex).toBe(0)
+  })
+  it('saddle stitch: no spine panel, front cover (page 1) stays on the right', () => {
+    const panels = coverPanels('saddle', 12)
+    expect(panels.map((p) => p.face)).toEqual(['back', 'front'])
+    expect(panels[0].pageIndex).toBe(11)
+    expect(panels[1].pageIndex).toBe(0)
+  })
+  it('front cover is always the rightmost panel and shows page 1', () => {
+    for (const b of ['saddle', 'perfect'] as const) {
+      const panels = coverPanels(b, 8)
+      const lastPanel = panels[panels.length - 1]
+      expect(lastPanel.face).toBe('front')
+      expect(lastPanel.pageIndex).toBe(0)
+      expect(panels[0].face).toBe('back')
+      expect(panels[0].pageIndex).toBe(7)
+    }
   })
 })
 

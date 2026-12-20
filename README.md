@@ -1,6 +1,6 @@
 # Magazine Maker
 
-ブラウザで雑誌・写真集を作成するWebアプリ（v0.3.0 / Phase 1）。
+ブラウザで雑誌・写真集を作成するWebアプリ（v0.3.1 / Phase 1）。
 
 - 公開URL: https://zangimangi.github.io/magazine-maker/
 - 仕様: [docs/SPEC.md](docs/SPEC.md) / 実装計画: [docs/PLAN.md](docs/PLAN.md)
@@ -30,6 +30,10 @@
 - Adobe風の操作感: ツール切替ショートカット（V/T/M/L/P/\\）、Space+ドラッグでパン、Ctrl/Cmd+スクロール・+/-・0（全体表示）でズーム、矢印キー微調整（0.5mm、Shiftで5mm）、Alt+ドラッグ複製、Shift+リサイズ（比率固定）/Shift+回転（15°刻み）、Escで選択解除
 - ルーラーからドラッグで任意ガイド線を作成（移動・Delete削除・スマートガイド吸着対象、プロジェクトに保存）
 - テキスト書式の拡充: 要素ごとにフォント選択（Noto Sans JP / Noto Serif JP / Shippori Mincho / Zen Kaku Gothic New / Kaisei Decol のWebフォント＋端末フォント、Google Fonts読み込み・オフライン時はフォールバック）、文字間隔（1/1000em単位）、行間（倍率）。Web書き出しでも再現
+
+## v0.3.1 の修正
+- 表紙プレビューとページサムネイルで画像が表示されない問題を修正（ミニ描画側で画像が原寸表示になっていた。画像要素の描画をフレーム基準に統一）
+- 右綴じの表紙プレビューで、表紙（1ページ目）が左面・裏表紙（最終ページ）が右面に表示されていた面の割り当てを修正（左面=裏表紙、右面=表紙）。各面に「表紙/背表紙/裏表紙」のラベルを追加
 
 ## 開発
 ```

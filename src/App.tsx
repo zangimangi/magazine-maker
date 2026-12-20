@@ -22,6 +22,7 @@ import {
   pageRule,
   paperById,
   ptToMm,
+  coverPanels,
   resolvePageElements,
   roundToValid,
   rulerTicks,
@@ -39,7 +40,7 @@ import {
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
 
-const VERSION = 'v0.3.0'
+const VERSION = 'v0.3.1'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
@@ -1274,7 +1275,16 @@ function ImgVisual({ el, pxPerMm }: { el: El; pxPerMm: number }) {
         src={el.src}
         alt=""
         draggable={false}
-        style={{ transform: `translate(${mmToPx(el.imgX ?? 0, pxPerMm)}px, ${mmToPx(el.imgY ?? 0, pxPerMm)}px) scale(${el.imgScale ?? 1})` }}
+        style={{
+          // Size the image to its frame explicitly: MiniEl contexts (thumbnails,
+          // cover preview) are not wrapped in .el, so the .el img stylesheet
+          // cannot be relied on — without this the img renders at natural size.
+          width: '100%',
+          height: '100%',
+          objectFit: 'cover',
+          display: 'block',
+          transform: `translate(${mmToPx(el.imgX ?? 0, pxPerMm)}px, ${mmToPx(el.imgY ?? 0, pxPerMm)}px) scale(${el.imgScale ?? 1})`,
+        }}
       />
     </div>
   )
@@ -1788,27 +1798,28 @@ function CoverPreview({ project, spine, onClose }: { project: Project; spine: nu
   const masters = project.masters ?? []
   const totalW = s.widthMm * 2 + spine
   const scale = Math.min(640 / totalW, 380 / s.heightMm)
-  const last = project.pages.length - 1
-  const coverEls = resolvePageElements(project.pages[0], masters, 0)
-  const backEls = resolvePageElements(project.pages[last], masters, last)
-  type Block = { label: string; w: number; els: El[] | null }
-  const blocks: Block[] = s.bindingSide === 'left'
-    ? [{ label: '裏表紙', w: s.widthMm, els: backEls }, { label: '背表紙', w: spine, els: null }, { label: '表紙', w: s.widthMm, els: coverEls }]
-    : [{ label: '表紙', w: s.widthMm, els: coverEls }, { label: '背表紙', w: spine, els: null }, { label: '裏表紙', w: s.widthMm, els: backEls }]
-  const shown = s.binding === 'perfect' ? blocks : blocks.filter((b) => b.label !== '背表紙')
+  const labels = { back: '裏表紙', spine: '背表紙', front: '表紙' } as const
+  const panels = coverPanels(s.binding, project.pages.length).map((p) => ({
+    ...p,
+    label: labels[p.face],
+    w: p.face === 'spine' ? spine : s.widthMm,
+    els: p.pageIndex === null ? null : resolvePageElements(project.pages[p.pageIndex], masters, p.pageIndex),
+  }))
   return (
     <div className="overlay" onClick={onClose}>
       <div className="cover-box" onClick={(e) => e.stopPropagation()}>
-        <div className="cover-row" style={{ height: s.heightMm * scale }}>
-          {shown.map((b) => (
-            <div
-              key={b.label}
-              className={b.label === '背表紙' ? 'cover-block spine' : 'cover-block design'}
-              style={{ width: Math.max(b.w * scale, b.label === '背表紙' ? 14 : 0), height: s.heightMm * scale }}
-            >
-              {b.label === '背表紙'
-                ? <span className="spine-text">{project.name}</span>
-                : b.els?.map((el) => <MiniEl key={el.id} el={el} scale={scale} />)}
+        <div className="cover-row">
+          {panels.map((p) => (
+            <div key={p.face} className="cover-col">
+              <div
+                className={p.face === 'spine' ? 'cover-block spine' : 'cover-block design'}
+                style={{ width: Math.max(p.w * scale, p.face === 'spine' ? 14 : 0), height: s.heightMm * scale }}
+              >
+                {p.face === 'spine'
+                  ? <span className="spine-text">{project.name}</span>
+                  : p.els?.map((el) => <MiniEl key={el.id} el={el} scale={scale} />)}
+              </div>
+              <div className="cover-label">{p.label}</div>
             </div>
           ))}
         </div>
