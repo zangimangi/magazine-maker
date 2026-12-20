@@ -31,6 +31,10 @@ import {
   nudgeStep,
   snapAngle15,
   guideLocalTargets,
+  FONT_OPTIONS,
+  fontCss,
+  trackingEm,
+  GOOGLE_FONTS_HREF,
 } from './logic'
 import type { El, MasterPage, Page, Project } from '../types'
 
@@ -342,6 +346,50 @@ describe('adobe-style operation helpers', () => {
     const n = normalizeProject(old)
     expect(n.guidesV).toEqual([])
     expect(n.guidesH).toEqual([])
+  })
+})
+
+describe('text formatting', () => {
+  it('fontCss resolves known ids and falls back to the default stack', () => {
+    expect(fontCss('noto-serif')).toContain("'Noto Serif JP'")
+    expect(fontCss('shippori')).toContain("'Shippori Mincho'")
+    expect(fontCss('kaisei')).toContain("'Kaisei Decol'")
+    expect(fontCss(undefined)).toBe(FONT_OPTIONS[0].css)
+    expect(fontCss('unknown-id')).toBe(FONT_OPTIONS[0].css)
+  })
+  it('offers at least 5 fonts including device fonts', () => {
+    expect(FONT_OPTIONS.length).toBeGreaterThanOrEqual(5)
+    expect(FONT_OPTIONS.map((f) => f.id)).toEqual(expect.arrayContaining(['sans', 'serif', 'noto-sans', 'noto-serif']))
+  })
+  it('trackingEm converts 1/1000 em units', () => {
+    expect(trackingEm(200)).toBe(0.2)
+    expect(trackingEm(-50)).toBe(-0.05)
+    expect(trackingEm(undefined)).toBe(0)
+  })
+  it('buildViewerHtml reproduces font, tracking and line height', () => {
+    const html = buildViewerHtml({
+      title: '書式',
+      widthMm: 210,
+      heightMm: 297,
+      bindingSide: 'left',
+      pages: [[{ id: 't1', type: 'text', x: 10, y: 10, w: 100, h: 30, rotation: 0, text: '書式テスト', fontSizePt: 12, fontFamily: 'noto-serif', tracking: 200, lineHeight: 2 }]],
+    })
+    expect(html).toContain("font-family:'Noto Serif JP'")
+    expect(html).toContain('letter-spacing:0.2em')
+    expect(html).toContain('line-height:2')
+    expect(html).toContain(GOOGLE_FONTS_HREF)
+  })
+  it('buildViewerHtml keeps formatting on warped text too', () => {
+    const html = buildViewerHtml({
+      title: '変形と書式',
+      widthMm: 210,
+      heightMm: 210,
+      bindingSide: 'left',
+      pages: [[{ id: 't2', type: 'text', x: 10, y: 10, w: 100, h: 30, rotation: 0, text: '曲がる文字', fontSizePt: 20, fontFamily: 'kaisei', tracking: 100, warp: { kind: 'wave', strength: 50 } }]],
+    })
+    expect(html).toContain('<textPath')
+    expect(html).toContain("'Kaisei Decol'")
+    expect(html).toContain('letter-spacing:0.1em')
   })
 })
 

@@ -298,6 +298,40 @@ export function exportFileName(projectName: string): string {
   return `${base}.html`
 }
 
+// ---- text formatting (shared by the editor and the web viewer) ----
+
+export interface FontOption {
+  id: string
+  label: string
+  /** CSS font-family stack; web fonts fall back to device fonts when offline. */
+  css: string
+}
+
+export const FONT_OPTIONS: FontOption[] = [
+  { id: 'sans', label: 'ゴシック（端末）', css: "-apple-system, BlinkMacSystemFont, 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', sans-serif" },
+  { id: 'noto-sans', label: 'Noto Sans JP', css: "'Noto Sans JP', -apple-system, 'Hiragino Kaku Gothic ProN', sans-serif" },
+  { id: 'zenkaku', label: 'Zen Kaku Gothic New', css: "'Zen Kaku Gothic New', 'Hiragino Kaku Gothic ProN', sans-serif" },
+  { id: 'serif', label: '明朝（端末）', css: "'Hiragino Mincho ProN', 'Yu Mincho', 'Noto Serif JP', serif" },
+  { id: 'noto-serif', label: 'Noto Serif JP', css: "'Noto Serif JP', 'Hiragino Mincho ProN', serif" },
+  { id: 'shippori', label: 'Shippori Mincho', css: "'Shippori Mincho', 'Hiragino Mincho ProN', serif" },
+  { id: 'kaisei', label: 'Kaisei Decol', css: "'Kaisei Decol', 'Hiragino Mincho ProN', serif" },
+]
+
+/** Google Fonts stylesheet that loads the web fonts above (400/700). Offline use falls back via the stacks. */
+export const GOOGLE_FONTS_HREF =
+  'https://fonts.googleapis.com/css2?family=Kaisei+Decol:wght@400;700&family=Noto+Sans+JP:wght@400;700&family=Noto+Serif+JP:wght@400;700&family=Shippori+Mincho:wght@400;700&family=Zen+Kaku+Gothic+New:wght@400;700&display=swap'
+
+export function fontCss(id: string | undefined): string {
+  return FONT_OPTIONS.find((f) => f.id === id)?.css ?? FONT_OPTIONS[0].css
+}
+
+/** Tracking is stored in 1/1000 em (Adobe-style); CSS letter-spacing wants em. */
+export function trackingEm(tracking: number | undefined): number {
+  return (tracking ?? 0) / 1000
+}
+
+export const DEFAULT_LINE_HEIGHT = 1.4
+
 // ---- text warp & photo mask (shared by the editor and the web viewer) ----
 
 const f2 = (n: number) => Math.round(n * 100) / 100
@@ -400,10 +434,10 @@ function viewerElHtml(el: El, pageW: number, pageH: number): string {
         const d = warpPath(el.warp.kind, el.warp.strength, el.w, el.h)
         const fs = ptToMm(el.fontSizePt ?? 14).toFixed(3)
         const pid = `wp-${el.id.replace(/[^a-zA-Z0-9_-]/g, '')}`
-        return `<div style="${base}"><svg viewBox="0 0 ${el.w} ${el.h}" width="100%" height="100%" style="display:block;overflow:visible"><defs><path id="${pid}" d="${d}" fill="none"></path></defs><text font-size="${fs}" font-weight="${el.bold ? 700 : 400}" fill="${el.color ?? '#222'}"><textPath href="#${pid}" startOffset="50%" text-anchor="middle">${escapeHtml(el.text ?? '')}</textPath></text></svg></div>`
+        return `<div style="${base}"><svg viewBox="0 0 ${el.w} ${el.h}" width="100%" height="100%" style="display:block;overflow:visible"><defs><path id="${pid}" d="${d}" fill="none"></path></defs><text font-size="${fs}" font-weight="${el.bold ? 700 : 400}" fill="${el.color ?? '#222'}" style="font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em"><textPath href="#${pid}" startOffset="50%" text-anchor="middle">${escapeHtml(el.text ?? '')}</textPath></text></svg></div>`
       }
       const fsCqw = ((ptToMm(el.fontSizePt ?? 14) / pageW) * 100).toFixed(3)
-      return `<div style="${base}font-size:${fsCqw}cqw;font-weight:${el.bold ? 700 : 400};color:${el.color ?? '#222'};white-space:pre-wrap;word-break:break-word;line-height:1.4;overflow:hidden">${escapeHtml(el.text ?? '')}</div>`
+      return `<div style="${base}font-size:${fsCqw}cqw;font-weight:${el.bold ? 700 : 400};color:${el.color ?? '#222'};font-family:${fontCss(el.fontFamily)};letter-spacing:${trackingEm(el.tracking)}em;line-height:${el.lineHeight ?? DEFAULT_LINE_HEIGHT};white-space:pre-wrap;word-break:break-word;overflow:hidden">${escapeHtml(el.text ?? '')}</div>`
     }
   }
 }
@@ -433,6 +467,9 @@ export function buildViewerHtml(input: ViewerInput): string {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="${GOOGLE_FONTS_HREF}" rel="stylesheet">
 <style>
 *{box-sizing:border-box}
 html,body{margin:0;padding:0;background:#f5f5f6;color:#222;font-family:-apple-system,BlinkMacSystemFont,'Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif}

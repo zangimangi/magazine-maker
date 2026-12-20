@@ -35,6 +35,12 @@ export interface El {
   stroke?: string
   /** Text warp (v0.3.0). Only used by text elements. */
   warp?: WarpSpec
+  /** Font id from FONT_OPTIONS (v0.3.0). Absent = default sans. Text/pagenum only. */
+  fontFamily?: string
+  /** Letter tracking in 1/1000 em (Adobe-style, v0.3.0). Absent = 0. */
+  tracking?: number
+  /** Line height multiplier (v0.3.0). Absent = 1.4. */
+  lineHeight?: number
   /** Photo mask (v0.3.0). Only used by image elements. */
   mask?: MaskSpec
   /** Image offset/scale inside its frame or mask, in mm / ratio (v0.3.0). Defaults 0 / 0 / 1. */

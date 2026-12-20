@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Binding, BindingSide, El, ElType, MasterPage, Orientation, Page, Project, Settings } from './types'
 import {
   BLEED_MM,
+  DEFAULT_LINE_HEIGHT,
+  FONT_OPTIONS,
   GRID_MM,
   PAPER_PRESETS,
   SIZE_PRESETS,
@@ -10,6 +12,7 @@ import {
   buildViewerHtml,
   clampCustomSize,
   exportFileName,
+  fontCss,
   guideLocalTargets,
   maskClipPath,
   masterById,
@@ -28,6 +31,7 @@ import {
   snapTargets,
   spineWidthMm,
   spreadIndices,
+  trackingEm,
   validatePageCount,
   warpPath,
   webImageSize,
@@ -1249,6 +1253,16 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   )
 }
 
+/** Shared text style (font / tracking / line height) for editor rendering. */
+const textStyle = (el: El, pxPerMm: number): React.CSSProperties => ({
+  fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm),
+  fontWeight: el.bold ? 700 : 400,
+  color: el.color,
+  fontFamily: fontCss(el.fontFamily),
+  letterSpacing: `${trackingEm(el.tracking)}em`,
+  lineHeight: el.lineHeight ?? DEFAULT_LINE_HEIGHT,
+})
+
 // ================= Shared element visuals =================
 /** Image with optional mask clip and inner offset/scale. Same math as the web viewer. */
 function ImgVisual({ el, pxPerMm }: { el: El; pxPerMm: number }) {
@@ -1280,7 +1294,7 @@ function WarpTextSvg({ el }: { el: El }) {
         fontSize={ptToMm(el.fontSizePt ?? 14)}
         fontWeight={el.bold ? 700 : 400}
         fill={el.color ?? '#222222'}
-        style={{ fontFamily: 'inherit' }}
+        style={{ fontFamily: fontCss(el.fontFamily), letterSpacing: `${trackingEm(el.tracking)}em` }}
       >
         <textPath href={`#${pid}`} startOffset="50%" textAnchor="middle">
           {el.text ?? ''}
@@ -1310,7 +1324,7 @@ function MiniEl({ el, scale, pagenumText }: { el: El; scale: number; pagenumText
       {el.type === 'text' && el.warp
         ? <WarpTextSvg el={el} />
         : (el.type === 'text' || el.type === 'pagenum') && (
-          <span style={{ fontSize: Math.max(3, ptToMm(el.fontSizePt ?? 14) * scale), fontWeight: el.bold ? 700 : 400, color: el.color, lineHeight: 1.2, display: 'block', whiteSpace: 'pre-wrap' }}>
+          <span style={{ fontSize: Math.max(3, ptToMm(el.fontSizePt ?? 14) * scale), fontWeight: el.bold ? 700 : 400, color: el.color, fontFamily: fontCss(el.fontFamily), letterSpacing: `${trackingEm(el.tracking)}em`, lineHeight: el.lineHeight ?? DEFAULT_LINE_HEIGHT, display: 'block', whiteSpace: 'pre-wrap' }}>
             {el.type === 'pagenum' ? (pagenumText ?? el.text ?? '') : el.text}
           </span>
         )}
@@ -1509,7 +1523,7 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
               {el.type === 'text' && el.warp
                 ? <WarpTextSvg el={el} />
                 : (el.type === 'text' || el.type === 'pagenum') && (
-                  <div className="text-body" style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}>
+                  <div className="text-body" style={textStyle(el, pxPerMm)}>
                     {el.text}
                   </div>
                 )}
@@ -1550,13 +1564,13 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
                       className="text-edit"
                       autoFocus
                       value={el.text ?? ''}
-                      style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}
+                      style={textStyle(el, pxPerMm)}
                       onChange={(e) => onUpdate(el.id, { text: e.target.value })}
                       onBlur={() => onEditText(null)}
                       onPointerDown={(e) => e.stopPropagation()}
                     />
                   ) : (
-                    <div className="text-body" style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}>
+                    <div className="text-body" style={textStyle(el, pxPerMm)}>
                       {el.type === 'pagenum' ? pagenumText : el.text}
                     </div>
                   )
@@ -1629,6 +1643,23 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
           <label className="field"><span>文字色</span>
             <input type="color" value={el.color ?? '#222222'} onChange={(e) => onChange({ color: e.target.value })} />
           </label>
+          <label className="field"><span>フォント</span>
+            <select value={el.fontFamily ?? 'sans'} onChange={(e) => onChange({ fontFamily: e.target.value })}>
+              {FONT_OPTIONS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+            </select>
+          </label>
+          <div className="grid2">
+            <label className="field small"><span>文字間隔 (1/1000em)</span>
+              <input type="number" min={-100} max={1000} step={10} value={el.tracking ?? 0}
+                onChange={(e) => onLive({ tracking: Number(e.target.value) || 0 })}
+                onBlur={(e) => onChange({ tracking: Number(e.target.value) || 0 })} />
+            </label>
+            <label className="field small"><span>行間（倍率）</span>
+              <input type="number" min={0.8} max={3} step={0.05} value={el.lineHeight ?? DEFAULT_LINE_HEIGHT}
+                onChange={(e) => onLive({ lineHeight: Number(e.target.value) || DEFAULT_LINE_HEIGHT })}
+                onBlur={(e) => onChange({ lineHeight: Number(e.target.value) || DEFAULT_LINE_HEIGHT })} />
+            </label>
+          </div>
         </>
       )}
       {el.type === 'text' && (
