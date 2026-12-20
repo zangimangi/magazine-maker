@@ -60,7 +60,7 @@ import { deleteProject, listProjects, saveProject } from './lib/db'
 import { pressSheets, printChecks, trimMarks } from './lib/pdf'
 import type { PdfKind } from './lib/pdfExport'
 
-const VERSION = 'v0.6.0'
+const VERSION = 'v0.6.1'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)

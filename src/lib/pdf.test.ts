@@ -292,6 +292,19 @@ describe('printChecks', () => {
     expect(dpiChecks.length).toBe(1)
     expect(dpiChecks[0].pageIndex).toBe(1)
   })
+  it('uses a 300dpi threshold for the dpi warning (spec §3.6)', () => {
+    const p = project()
+    const pages = resolved(p)
+    // 1000px over 100mm = 254dpi: inside the 200–300 band, must be flagged.
+    pages[1] = [el({ type: 'image', w: 100, h: 100, natW: 1000, natH: 1000, fileName: 'mid.jpg' })]
+    // 1200px over 100mm = 305dpi: just above the threshold, must not be flagged.
+    pages[2] = [el({ type: 'image', w: 100, h: 100, natW: 1200, natH: 1200, fileName: 'hi.jpg' })]
+    const dpiChecks = printChecks(p, pages).filter((c) => c.kind === 'dpi')
+    expect(dpiChecks.length).toBe(1)
+    expect(dpiChecks[0].pageIndex).toBe(1)
+    expect(dpiChecks[0].message).toContain('約254dpi')
+    expect(dpiChecks[0].message).toContain('300dpi未満')
+  })
   it('flags bleed shortage but not full-bleed images', () => {
     const p = project()
     const pages = resolved(p)

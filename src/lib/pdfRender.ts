@@ -529,7 +529,7 @@ export function drawTrimMarks(page: PDFPage, ctx: RenderAssets, trimXPt: number,
 function setMetadata(doc: PDFDocument, project: Project, ctx: RenderAssets, kindLabel: string) {
   doc.setTitle(project.name)
   doc.setCreator('Magazine Maker')
-  doc.setProducer('Magazine Maker v0.6.0')
+  doc.setProducer('Magazine Maker v0.6.1')
   doc.setSubject(
     ctx.mode === 'cmyk'
       ? `${kindLabel}（簡易CMYK変換で出力: 写真は近似変換のため色再現は保証されません）`

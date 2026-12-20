@@ -25,26 +25,36 @@ import {
  * family cannot be fetched, Noto Sans JP is substituted and the fact is
  * reported back to the dialog.
  */
+/**
+ * Full-font static TTF URLs on fonts.gstatic.com. These are the exact URLs
+ * the Google Fonts CSS API (css2, legacy user agent) returns for
+ * `family=<Family>:wght@400;700` — one un-split TTF per weight with the
+ * full Japanese glyph set. Verified 2026-12-20 (v0.6.1): every URL returns
+ * 200 with a full sfnt whose name table matches the family/weight.
+ * (The previous table carried a corrupted Noto Sans JP 700 URL that 404s,
+ * which made every export fail; see fetchFontBytes for the fallbacks that
+ * keep a single bad URL from ever blocking an export again.)
+ */
 const FONT_URLS: Record<string, { 400: string; 700: string }> = {
   'noto-sans': {
-    400: 'https://fonts.gstatic.com/s/notosansjp/v57/-F6jfjtqLzI2JPCgQBnw7HFyzSD-AsregP8VFBEj75s.ttf',
-    700: 'https://fonts.gstatic.com/s/notosansjp/v57/-F6jfjtqLzI2JPCgQBnw7HFPYk75s.ttf',
+    400: 'https://fonts.gstatic.com/s/notosansjp/v57/-F6jfjtqLzI2JPCgQBnw7HFyzSD-AsregP8VFBEj75vY1Lw_.ttf',
+    700: 'https://fonts.gstatic.com/s/notosansjp/v57/-F6jfjtqLzI2JPCgQBnw7HFyzSD-AsregP8VFPYk75vY1Lw_.ttf',
   },
   'noto-serif': {
-    400: 'https://fonts.gstatic.com/s/notoserifjp/v34/xn71YHs72GKoTvER4Gn3b5eMRtWGkp6o7MjQ2bwxOubA.ttf',
-    700: 'https://fonts.gstatic.com/s/notoserifjp/v34/xn71YHs72GKoTvER4Gn3b5eMRtWGkp6o7MjQ2bzWPebA.ttf',
+    400: 'https://fonts.gstatic.com/s/notoserifjp/v34/xn71YHs72GKoTvER4Gn3b5eMRtWGkp6o7MjQ2bwxOubAILW5wQ.ttf',
+    700: 'https://fonts.gstatic.com/s/notoserifjp/v34/xn71YHs72GKoTvER4Gn3b5eMRtWGkp6o7MjQ2bzWPebAILW5wQ.ttf',
   },
   zenkaku: {
-    400: 'https://fonts.gstatic.com/s/zenkakugothicnew/v19/gNMYW2drQpDw0GjzrVNFf_valaDBcznOkjs.ttf',
-    700: 'https://fonts.gstatic.com/s/zenkakugothicnew/v19/gNMVW2drQpDw0GjzrVNFf_valaDBcznOqodNaWQ.ttf',
+    400: 'https://fonts.gstatic.com/s/zenkakugothicnew/v19/gNMYW2drQpDw0GjzrVNFf_valaDBcznOkjtiS2z4.ttf',
+    700: 'https://fonts.gstatic.com/s/zenkakugothicnew/v19/gNMVW2drQpDw0GjzrVNFf_valaDBcznOqodNaWTSSmlN.ttf',
   },
   shippori: {
-    400: 'https://fonts.gstatic.com/s/shipporimincho/v17/VdGGAZweH5EbgHY6YExcZfDoj0BA2w.ttf',
-    700: 'https://fonts.gstatic.com/s/shipporimincho/v17/VdGDAZweH5EbgHY6YExcZfDoj0B4Z9Cm5A.ttf',
+    400: 'https://fonts.gstatic.com/s/shipporimincho/v17/VdGGAZweH5EbgHY6YExcZfDoj0BA2_-E7Ls.ttf',
+    700: 'https://fonts.gstatic.com/s/shipporimincho/v17/VdGDAZweH5EbgHY6YExcZfDoj0B4Z9Cm5JEI5-4.ttf',
   },
   kaisei: {
-    400: 'https://fonts.gstatic.com/s/kaiseidecol/v12/bMrwmSqP45sidWf3QmfFW6iyWw.ttf',
-    700: 'https://fonts.gstatic.com/s/kaiseidecol/v12/bMrvmSqP45sidWf3QmfFW6iK534r0w.ttf',
+    400: 'https://fonts.gstatic.com/s/kaiseidecol/v12/bMrwmSqP45sidWf3QmfFW6iyW1EJ22I.ttf',
+    700: 'https://fonts.gstatic.com/s/kaiseidecol/v12/bMrvmSqP45sidWf3QmfFW6iK534r00i5qb8.ttf',
   },
 }
 
@@ -61,14 +71,35 @@ const EXTRA_CHARS = '※・0123456789.,%+- '
 
 const fontBytesCache = new Map<string, Promise<ArrayBuffer>>()
 
+/** sfnt magic: 0x00010000 (TrueType), 'true', 'OTTO' (CFF), 'ttcf' (collection). */
+export function isSfntBytes(bytes: ArrayBuffer): boolean {
+  if (bytes.byteLength < 4) return false
+  const b = new Uint8Array(bytes, 0, 4)
+  return (
+    (b[0] === 0x00 && b[1] === 0x01 && b[2] === 0x00 && b[3] === 0x00) ||
+    (b[0] === 0x74 && b[1] === 0x72 && b[2] === 0x75 && b[3] === 0x65) || // true
+    (b[0] === 0x4f && b[1] === 0x54 && b[2] === 0x54 && b[3] === 0x4f) || // OTTO
+    (b[0] === 0x74 && b[1] === 0x74 && b[2] === 0x63 && b[3] === 0x66) // ttcf
+  )
+}
+
 function fetchFontBytes(family: string, bucket: 400 | 700): Promise<ArrayBuffer> {
   const url = FONT_URLS[family]?.[bucket]
   if (!url) return Promise.reject(new Error(`unknown font family ${family}`))
   let hit = fontBytesCache.get(url)
   if (!hit) {
-    hit = fetch(url).then((r) => {
+    hit = (async () => {
+      const r = await fetch(url)
       if (!r.ok) throw new Error(`font fetch failed: ${r.status}`)
-      return r.arrayBuffer()
+      const buf = await r.arrayBuffer()
+      // Guard against error pages / wrong payloads reaching the subsetter.
+      if (!isSfntBytes(buf)) throw new Error('font fetch returned a non-font payload')
+      return buf
+    })()
+    // Do not let a rejected promise poison the cache: a later retry in the
+    // same session must be able to succeed (v0.6.0 cached failures forever).
+    hit.catch(() => {
+      if (fontBytesCache.get(url) === hit) fontBytesCache.delete(url)
     })
     fontBytesCache.set(url, hit)
   }
@@ -127,23 +158,50 @@ async function prepareFonts(
   const { subsetFontSfnt } = await import('./subsetFontBrowser')
   const wanted = collectChars(resolved)
   const out = new Map<string, FontAsset>()
-  const load = async (family: string, bucket: 400 | 700, chars: Set<string>): Promise<FontAsset> => {
+  const noted = new Set<string>()
+  const note = (msg: string) => {
+    if (!noted.has(msg)) {
+      noted.add(msg)
+      notes.push(msg)
+    }
+  }
+  const embed = async (family: string, bucket: 400 | 700, chars: Set<string>): Promise<FontAsset> => {
     const full = await fetchFontBytes(family, bucket)
     const text = [...chars].join('')
     const subset = await subsetFontSfnt(new Uint8Array(full), text)
     const font = await doc.embedFont(new Uint8Array(subset))
     return { font, metrics: metricsOf(full) }
   }
+  /**
+   * Load one family for the requested bucket; if that bucket's file cannot
+   * be fetched, fall back to the family's other bucket (subsetting it with
+   * this bucket's characters) so a single dead URL degrades the weight
+   * instead of failing the whole export.
+   */
+  const loadFamily = async (family: string, bucket: 400 | 700, chars: Set<string>): Promise<FontAsset> => {
+    try {
+      return await embed(family, bucket, chars)
+    } catch {
+      const alt = (bucket === 700 ? 400 : 700) as 400 | 700
+      const got = await embed(family, alt, chars)
+      note(`フォント「${FAMILY_LABELS[family] ?? family}」の${bucket === 700 ? '太字' : '標準'}を取得できなかったため、同じフォントの${alt === 700 ? '太字' : '標準'}で代替しました`)
+      return got
+    }
+  }
+  const FONT_FETCH_ERROR = 'フォントを取得できませんでした。通信環境を確認して、もう一度お試しください。'
   for (const [key, chars] of wanted) {
     const [family, bucketStr] = key.split(':')
     const bucket = (bucketStr === '700' ? 700 : 400) as 400 | 700
     try {
-      out.set(key, await load(family, bucket, chars))
+      out.set(key, await loadFamily(family, bucket, chars))
     } catch {
-      if (family === 'noto-sans') throw new Error('フォントを取得できませんでした。通信環境を確認して、もう一度お試しください。')
-      notes.push(`フォント「${FAMILY_LABELS[family] ?? family}」を取得できなかったため、Noto Sans JP で代替しました`)
-      if (!out.has(`noto-sans:${bucket}`)) out.set(`noto-sans:${bucket}`, await load('noto-sans', bucket, chars))
-      out.set(key, out.get(`noto-sans:${bucket}`)!)
+      if (family === 'noto-sans') throw new Error(FONT_FETCH_ERROR)
+      note(`フォント「${FAMILY_LABELS[family] ?? family}」を取得できなかったため、Noto Sans JP で代替しました`)
+      try {
+        out.set(key, await loadFamily('noto-sans', bucket, chars))
+      } catch {
+        throw new Error(FONT_FETCH_ERROR)
+      }
     }
   }
   return out
