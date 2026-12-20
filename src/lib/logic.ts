@@ -1,4 +1,4 @@
-import type { Binding, Orientation } from '../types'
+import type { Binding, El, Orientation } from '../types'
 
 export const BLEED_MM = 3
 export const CUSTOM_MIN_MM = 50
@@ -105,6 +105,102 @@ export function ptToMm(pt: number): number {
 }
 /** CSS px per mm at 96dpi — used for the "actual size" zoom reference. */
 export const CSS_PX_PER_MM = 96 / 25.4
+
+// ---- smart guides / snapping (all values in mm) ----
+export const SNAP_THRESHOLD_MM = 1.5
+export const GRID_MM = 5
+
+export interface SnapTargets {
+  v: number[] // x positions of vertical guide lines
+  h: number[] // y positions of horizontal guide lines
+}
+
+/** Guide line positions for a page: edges, center, safety margin, and other elements' edges/centers. */
+export function snapTargets(pageW: number, pageH: number, marginMm: number, others: El[]): SnapTargets {
+  const v: number[] = [0, pageW / 2, pageW]
+  const h: number[] = [0, pageH / 2, pageH]
+  if (marginMm > 0) {
+    v.push(marginMm, pageW - marginMm)
+    h.push(marginMm, pageH - marginMm)
+  }
+  for (const e of others) {
+    v.push(e.x, e.x + e.w / 2, e.x + e.w)
+    h.push(e.y, e.y + e.h / 2, e.y + e.h)
+  }
+  return { v, h }
+}
+
+export interface SnapBox {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface SnapResult {
+  x: number
+  y: number
+  vGuides: number[]
+  hGuides: number[]
+  snappedX: boolean
+  snappedY: boolean
+}
+
+function snapAxis(pos: number, size: number, targets: number[], threshold: number): { pos: number; guides: number[]; snapped: boolean } {
+  const edges = [pos, pos + size / 2, pos + size]
+  let best: number | null = null
+  for (const t of targets) {
+    for (const edge of edges) {
+      const adj = t - edge
+      if (Math.abs(adj) <= threshold && (best === null || Math.abs(adj) < Math.abs(best))) best = adj
+    }
+  }
+  if (best === null) return { pos, guides: [], snapped: false }
+  const next = pos + best
+  const nextEdges = [next, next + size / 2, next + size]
+  const guides = targets.filter((t) => nextEdges.some((e) => Math.abs(e - t) < 0.01))
+  return { pos: next, guides, snapped: true }
+}
+
+/** Snap a moving box to the nearest guide lines within the threshold. */
+export function snapMove(box: SnapBox, targets: SnapTargets, threshold: number = SNAP_THRESHOLD_MM): SnapResult {
+  const sx = snapAxis(box.x, box.w, targets.v, threshold)
+  const sy = snapAxis(box.y, box.h, targets.h, threshold)
+  return { x: sx.pos, y: sy.pos, vGuides: sx.guides, hGuides: sy.guides, snappedX: sx.snapped, snappedY: sy.snapped }
+}
+
+/** Snap a value to the nearest grid step. */
+export function snapGridValue(value: number, gridMm: number = GRID_MM): number {
+  if (gridMm <= 0) return value
+  return Math.round(value / gridMm) * gridMm
+}
+
+// ---- ruler ----
+/** Major tick step (mm) for a ruler at the given scale: the smallest step that stays readable. */
+export function rulerStepMm(pxPerMm: number): number {
+  for (const step of [5, 10, 25, 50, 100]) {
+    if (step * pxPerMm >= 45) return step
+  }
+  return 100
+}
+
+export interface RulerTick {
+  pos: number // mm from origin
+  major: boolean
+}
+
+/** Tick marks for a ruler of the given length. Minor ticks are 1/5 of the major step. */
+export function rulerTicks(lengthMm: number, pxPerMm: number): RulerTick[] {
+  const major = rulerStepMm(pxPerMm)
+  const minor = major / 5
+  const ticks: RulerTick[] = []
+  const count = Math.floor(lengthMm / minor + 1e-9)
+  for (let i = 0; i <= count; i++) {
+    const pos = Math.round(i * minor * 100) / 100
+    ticks.push({ pos, major: i % 5 === 0 })
+  }
+  return ticks
+}
 
 /** Spread pairing: returns the page indices shown for a given current page in spread mode. */
 export function spreadIndices(current: number, total: number): number[] {

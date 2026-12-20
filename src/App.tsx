@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Binding, BindingSide, El, Orientation, Page, Project, Settings } from './types'
+import type { Binding, BindingSide, El, ElType, Orientation, Page, Project, Settings } from './types'
 import {
   BLEED_MM,
+  GRID_MM,
   PAPER_PRESETS,
   SIZE_PRESETS,
   addUnit,
@@ -12,13 +13,19 @@ import {
   paperById,
   ptToMm,
   roundToValid,
+  rulerTicks,
+  snapGridValue,
+  snapMove,
+  snapTargets,
   spineWidthMm,
   spreadIndices,
   validatePageCount,
+  type SnapTargets,
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
 
-const VERSION = 'v0.1.0'
+const VERSION = 'v0.2.0'
+const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
 const blankPage = (): Page => ({ id: uid(), elements: [] })
@@ -198,6 +205,15 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
   )
 }
 
+const EL_TYPE_LABEL: Record<ElType, string> = { image: '画像', text: 'テキスト', rect: '矩形', ellipse: '円', line: '線' }
+function layerName(el: El): string {
+  if (el.type === 'text') {
+    const t = (el.text ?? '').split('\n')[0].trim()
+    return t ? `テキスト：${t.slice(0, 10)}` : 'テキスト'
+  }
+  return EL_TYPE_LABEL[el.type]
+}
+
 // ================= Editor =================
 interface Sel { page: number; id: string }
 
@@ -211,7 +227,11 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [showMargin, setShowMargin] = useState(true)
   const [showGutter, setShowGutter] = useState(true)
   const [showCover, setShowCover] = useState(false)
+  const [snapOn, setSnapOn] = useState(true)
+  const [gridOn, setGridOn] = useState(false)
+  const [gridSnap, setGridSnap] = useState(false)
   const [editingText, setEditingText] = useState<string | null>(null)
+  const pendingImg = useRef<{ page: number; x: number; y: number } | null>(null)
   const undoRef = useRef<string[]>([])
   const redoRef = useRef<string[]>([])
   const [, force] = useState(0)
@@ -300,12 +320,30 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     setSel({ page, id: el.id })
   }
 
-  const addText = () => addEl({ id: uid(), type: 'text', x: 20, y: 20, w: 80, h: 15, rotation: 0, text: 'テキスト', fontSizePt: 14, bold: false, color: '#222222' })
-  const addRect = () => addEl({ id: uid(), type: 'rect', x: 20, y: 20, w: 60, h: 40, rotation: 0, fill: '#dbe7ff' })
-  const addEllipse = () => addEl({ id: uid(), type: 'ellipse', x: 20, y: 20, w: 50, h: 50, rotation: 0, fill: '#dbe7ff' })
-  const addLine = () => addEl({ id: uid(), type: 'line', x: 20, y: 30, w: 70, h: 0, rotation: 0, stroke: '#222222' })
+  const makeEl = (type: ElType): El => {
+    switch (type) {
+      case 'text': return { id: uid(), type, x: 20, y: 20, w: 80, h: 15, rotation: 0, text: 'テキスト', fontSizePt: 14, bold: false, color: '#222222' }
+      case 'rect': return { id: uid(), type, x: 20, y: 20, w: 60, h: 40, rotation: 0, fill: '#dbe7ff' }
+      case 'ellipse': return { id: uid(), type, x: 20, y: 20, w: 50, h: 50, rotation: 0, fill: '#dbe7ff' }
+      case 'line': return { id: uid(), type, x: 20, y: 30, w: 70, h: 0, rotation: 0, stroke: '#222222' }
+      case 'image': return { id: uid(), type, x: 20, y: 20, w: 60, h: 40, rotation: 0 }
+    }
+  }
 
-  const onImageFile = (f: File) => {
+  const addText = () => addEl(makeEl('text'))
+  const addRect = () => addEl(makeEl('rect'))
+  const addEllipse = () => addEl(makeEl('ellipse'))
+  const addLine = () => addEl(makeEl('line'))
+
+  /** Add an element of the given type so its center lands on (cxMm, cyMm) of the given page. */
+  const addElAt = (type: ElType, page: number, cxMm: number, cyMm: number) => {
+    const el = makeEl(type)
+    el.x = round2(Math.min(Math.max(cxMm - el.w / 2, 0), Math.max(0, s.widthMm - el.w)))
+    el.y = round2(Math.min(Math.max(cyMm - el.h / 2, 0), Math.max(0, s.heightMm - el.h)))
+    addEl(el, page)
+  }
+
+  const placeImage = (f: File, at?: { page: number; x: number; y: number }) => {
     const reader = new FileReader()
     reader.onload = () => {
       const src = String(reader.result)
@@ -316,23 +354,50 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
         let w = maxW
         let h = (w * img.naturalHeight) / img.naturalWidth
         if (h > maxH) { h = maxH; w = (h * img.naturalWidth) / img.naturalHeight }
-        addEl({ id: uid(), type: 'image', x: (s.widthMm - w) / 2, y: (s.heightMm - h) / 2, w: round2(w), h: round2(h), rotation: 0, src })
+        const page = at?.page ?? pageIdx
+        const cx = at?.x ?? s.widthMm / 2
+        const cy = at?.y ?? s.heightMm / 2
+        const x = Math.min(Math.max(cx - w / 2, 0), Math.max(0, s.widthMm - w))
+        const y = Math.min(Math.max(cy - h / 2, 0), Math.max(0, s.heightMm - h))
+        addEl({ id: uid(), type: 'image', x: round2(x), y: round2(y), w: round2(w), h: round2(h), rotation: 0, src }, page)
       }
       img.src = src
     }
     reader.readAsDataURL(f)
   }
 
-  const moveLayer = (dir: 1 | -1) => {
-    if (!sel) return
+  const onImageFile = (f: File) => {
+    const at = pendingImg.current ?? undefined
+    pendingImg.current = null
+    placeImage(f, at)
+  }
+
+  /** Palette item dropped on a page. Images go through the file picker, placed at the drop point. */
+  const onPaletteDrop = (type: ElType, page: number, xMm: number, yMm: number) => {
+    if (type === 'image') {
+      pendingImg.current = { page, x: xMm, y: yMm }
+      fileRef.current?.click()
+      return
+    }
+    addElAt(type, page, xMm, yMm)
+  }
+
+  const onDropFiles = (page: number, f: File, xMm: number, yMm: number) => placeImage(f, { page, x: xMm, y: yMm })
+
+  const moveLayerFor = (page: number, id: string, dir: 1 | -1) => {
     const next = clone(project)
-    const arr = next.pages[sel.page].elements
-    const i = arr.findIndex((e) => e.id === sel.id)
+    const arr = next.pages[page].elements
+    const i = arr.findIndex((e) => e.id === id)
     const j = i + dir
     if (i < 0 || j < 0 || j >= arr.length) return
     snapshot()
     ;[arr[i], arr[j]] = [arr[j], arr[i]]
     setProject(next)
+  }
+
+  const moveLayer = (dir: 1 | -1) => {
+    if (!sel) return
+    moveLayerFor(sel.page, sel.id, dir)
   }
 
   const duplicateSelected = () => {
@@ -399,6 +464,17 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const visible = spread ? spreadIndices(pageIdx, project.pages.length) : [pageIdx]
   const displayPages = s.bindingSide === 'right' && visible.length === 2 ? [...visible].reverse() : visible
 
+  // ruler geometry: origin at the first page's trim corner, scale follows zoom
+  const bleedPx = mmToPx(BLEED_MM, pxPerMm)
+  const pageWPx = mmToPx(s.widthMm, pxPerMm)
+  const pageHPx = mmToPx(s.heightMm, pxPerMm)
+  const gapPx = 10
+  const gapMm = (gapPx + bleedPx * 2) / pxPerMm
+  const spreadWidthMm = displayPages.length * s.widthMm + Math.max(0, displayPages.length - 1) * gapMm
+  const spreadRowW = displayPages.length * (pageWPx + bleedPx * 2) + Math.max(0, displayPages.length - 1) * gapPx
+  const spreadRowH = pageHPx + bleedPx * 2
+  const layerPage = sel?.page ?? pageIdx
+
   return (
     <div className="editor">
       <header className="ed-head">
@@ -417,43 +493,81 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           <label><input type="checkbox" checked={showMargin} onChange={(e) => setShowMargin(e.target.checked)} />マージン</label>
           <label><input type="checkbox" checked={showGutter} onChange={(e) => setShowGutter(e.target.checked)} />ノド</label>
         </div>
+        <div className="head-group guides">
+          <label><input type="checkbox" checked={snapOn} onChange={(e) => setSnapOn(e.target.checked)} />スマートガイド</label>
+          <label><input type="checkbox" checked={gridOn} onChange={(e) => setGridOn(e.target.checked)} />グリッド</label>
+          <label><input type="checkbox" checked={gridSnap} onChange={(e) => setGridSnap(e.target.checked)} />グリッド吸着</label>
+        </div>
         <button className="toggle" onClick={() => setShowCover(true)}>表紙プレビュー</button>
         <span className="version">{VERSION}</span>
       </header>
 
       <div className="ed-body">
         <nav className="tools">
-          <button title="画像を追加" onClick={() => fileRef.current?.click()}><Icon d={I.image} /></button>
+          <button
+            title="画像を追加（ページへドラッグ／ここへファイルをドロップ）"
+            draggable
+            onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'image'); e.dataTransfer.effectAllowed = 'copy' }}
+            onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
+            onDrop={(e) => { const f = e.dataTransfer.files?.[0]; if (f) { e.preventDefault(); pendingImg.current = null; placeImage(f) } }}
+            onClick={() => { pendingImg.current = null; fileRef.current?.click() }}
+          ><Icon d={I.image} /></button>
           <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) onImageFile(f); e.target.value = '' }} />
-          <button title="テキストを追加" onClick={addText}><Icon d={I.text} /></button>
-          <button title="矩形を追加" onClick={addRect}><Icon d={I.rect} /></button>
-          <button title="円を追加" onClick={addEllipse}><Icon d={I.ellipse} /></button>
-          <button title="線を追加" onClick={addLine}><Icon d={I.line} /></button>
+          <button title="テキストを追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'text'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addText}><Icon d={I.text} /></button>
+          <button title="矩形を追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'rect'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addRect}><Icon d={I.rect} /></button>
+          <button title="円を追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'ellipse'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addEllipse}><Icon d={I.ellipse} /></button>
+          <button title="線を追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'line'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addLine}><Icon d={I.line} /></button>
           <div className="tools-sep" />
           <button title="元に戻す" onClick={undo} disabled={undoRef.current.length === 0}><Icon d={I.undo} /></button>
           <button title="やり直し" onClick={redo} disabled={redoRef.current.length === 0}><Icon d={I.redo} /></button>
         </nav>
 
         <div className="canvas-wrap" onPointerDown={(e) => { if (e.target === e.currentTarget) setSel(null) }}>
-          <div className="spread-row">
-            {displayPages.map((pi) => (
-              <PageCanvas
-                key={project.pages[pi].id}
-                page={project.pages[pi]}
-                pageIdx={pi}
-                settings={s}
-                pxPerMm={pxPerMm}
-                sel={sel}
-                showBleed={showBleed}
-                showMargin={showMargin}
-                editingText={editingText}
-                onSelect={(id) => { setPageIdx(pi); setSel(id ? { page: pi, id } : null) }}
-                onBeginChange={snapshot}
-                onUpdate={(id, patch) => updateEl(pi, id, patch)}
-                onEditText={setEditingText}
-              />
-            ))}
-            {spread && visible.length === 2 && showGutter && <div className="gutter-line" />}
+          <div className="canvas-grid">
+            <div className="ruler-corner" />
+            <div className="ruler ruler-top" style={{ width: spreadRowW }}>
+              <div className="ruler-track" style={{ left: bleedPx, width: spreadWidthMm * pxPerMm }}>
+                {rulerTicks(spreadWidthMm, pxPerMm).map((t) => (
+                  <span key={t.pos} className={t.major ? 'rtick major' : 'rtick'} style={{ left: t.pos * pxPerMm }}>
+                    {t.major && <span className="rtick-label">{t.pos}</span>}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="ruler ruler-left" style={{ height: spreadRowH }}>
+              <div className="ruler-track-v" style={{ top: bleedPx, height: pageHPx }}>
+                {rulerTicks(s.heightMm, pxPerMm).map((t) => (
+                  <span key={t.pos} className={t.major ? 'rtick major' : 'rtick'} style={{ top: t.pos * pxPerMm }}>
+                    {t.major && t.pos > 0 && <span className="rtick-label">{t.pos}</span>}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="spread-row">
+              {displayPages.map((pi) => (
+                <PageCanvas
+                  key={project.pages[pi].id}
+                  page={project.pages[pi]}
+                  pageIdx={pi}
+                  settings={s}
+                  pxPerMm={pxPerMm}
+                  sel={sel}
+                  showBleed={showBleed}
+                  showMargin={showMargin}
+                  snapOn={snapOn}
+                  gridOn={gridOn}
+                  gridSnap={gridSnap}
+                  editingText={editingText}
+                  onSelect={(id) => { setPageIdx(pi); setSel(id ? { page: pi, id } : null) }}
+                  onBeginChange={snapshot}
+                  onUpdate={(id, patch) => updateEl(pi, id, patch)}
+                  onEditText={setEditingText}
+                  onPaletteDrop={onPaletteDrop}
+                  onDropFiles={onDropFiles}
+                />
+              ))}
+              {spread && visible.length === 2 && showGutter && <div className="gutter-line" />}
+            </div>
           </div>
         </div>
 
@@ -489,6 +603,22 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
               </label>
             </div>
           )}
+          <div className="layer-panel">
+            <h3>レイヤー（{layerPage + 1}ページ目）</h3>
+            {project.pages[layerPage].elements.length === 0 && <p className="muted">要素なし</p>}
+            {[...project.pages[layerPage].elements].reverse().map((el) => {
+              const active = sel?.page === layerPage && sel?.id === el.id
+              return (
+                <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => { setPageIdx(layerPage); setSel({ page: layerPage, id: el.id }) }}>
+                  <span className="layer-name">{layerName(el)}</span>
+                  <span className="layer-btns">
+                    <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, 1) }}>↑</button>
+                    <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, -1) }}>↓</button>
+                  </span>
+                </div>
+              )
+            })}
+          </div>
         </aside>
       </div>
 
@@ -527,9 +657,10 @@ interface DragState {
   orig: El
   centerX: number
   centerY: number
+  targets: SnapTargets | null
 }
 
-function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMargin, editingText, onSelect, onBeginChange, onUpdate, onEditText }: {
+function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMargin, snapOn, gridOn, gridSnap, editingText, onSelect, onBeginChange, onUpdate, onEditText, onPaletteDrop, onDropFiles }: {
   page: Page
   pageIdx: number
   settings: Settings
@@ -537,14 +668,21 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
   sel: Sel | null
   showBleed: boolean
   showMargin: boolean
+  snapOn: boolean
+  gridOn: boolean
+  gridSnap: boolean
   editingText: string | null
   onSelect: (id: string | null) => void
   onBeginChange: () => void
   onUpdate: (id: string, patch: Partial<El>) => void
   onEditText: (id: string | null) => void
+  onPaletteDrop: (type: ElType, page: number, xMm: number, yMm: number) => void
+  onDropFiles: (page: number, f: File, xMm: number, yMm: number) => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const drag = useRef<DragState | null>(null)
+  const [dragGuides, setDragGuides] = useState<{ v: number[]; h: number[] } | null>(null)
+  const [dropActive, setDropActive] = useState(false)
   const W = mmToPx(settings.widthMm, pxPerMm)
   const H = mmToPx(settings.heightMm, pxPerMm)
 
@@ -557,6 +695,9 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
       id: el.id, mode, startX: e.clientX, startY: e.clientY, orig: clone(el),
       centerX: rect.left + mmToPx(el.x + el.w / 2, pxPerMm),
       centerY: rect.top + mmToPx(el.y + el.h / 2, pxPerMm),
+      targets: mode === 'move'
+        ? snapTargets(settings.widthMm, settings.heightMm, settings.marginMm, page.elements.filter((o) => o.id !== el.id))
+        : null,
     }
     const move = (ev: PointerEvent) => {
       const d = drag.current
@@ -564,7 +705,23 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
       const dxMm = (ev.clientX - d.startX) / pxPerMm
       const dyMm = (ev.clientY - d.startY) / pxPerMm
       if (d.mode === 'move') {
-        onUpdate(d.id, { x: round2(d.orig.x + dxMm), y: round2(d.orig.y + dyMm) })
+        let nx = d.orig.x + dxMm
+        let ny = d.orig.y + dyMm
+        let gv: number[] = []
+        let gh: number[] = []
+        if (snapOn && d.targets) {
+          const r = snapMove({ x: nx, y: ny, w: d.orig.w, h: d.orig.h }, d.targets)
+          nx = r.x; ny = r.y; gv = r.vGuides; gh = r.hGuides
+          if (gridSnap) {
+            if (!r.snappedX) nx = snapGridValue(nx)
+            if (!r.snappedY) ny = snapGridValue(ny)
+          }
+        } else if (gridSnap) {
+          nx = snapGridValue(nx)
+          ny = snapGridValue(ny)
+        }
+        setDragGuides(gv.length || gh.length ? { v: gv, h: gh } : null)
+        onUpdate(d.id, { x: round2(nx), y: round2(ny) })
       } else if (d.mode === 'resize') {
         const rad = (d.orig.rotation * Math.PI) / 180
         const lx = dxMm * Math.cos(rad) + dyMm * Math.sin(rad)
@@ -580,6 +737,7 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
     }
     const up = () => {
       drag.current = null
+      setDragGuides(null)
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
     }
@@ -589,16 +747,45 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
 
   const bleed = mmToPx(BLEED_MM, pxPerMm)
   const margin = mmToPx(settings.marginMm, pxPerMm)
+  const gridPx = mmToPx(GRID_MM, pxPerMm)
+
+  const dropPosMm = (e: React.DragEvent) => {
+    const rect = ref.current!.getBoundingClientRect()
+    return { x: (e.clientX - rect.left) / pxPerMm, y: (e.clientY - rect.top) / pxPerMm }
+  }
 
   return (
     <div className="page-shell" style={{ width: W + bleed * 2, height: H + bleed * 2 }}>
       {showBleed && <div className="bleed-box" />}
       <div
         ref={ref}
-        className="page"
+        className={dropActive ? 'page drop-active' : 'page'}
         style={{ width: W, height: H, left: bleed, top: bleed }}
         onPointerDown={(e) => { if (e.target === e.currentTarget) onSelect(null) }}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes(PALETTE_DND_TYPE) || e.dataTransfer.types.includes('Files')) {
+            e.preventDefault()
+            e.dataTransfer.dropEffect = 'copy'
+            setDropActive(true)
+          }
+        }}
+        onDragLeave={() => setDropActive(false)}
+        onDrop={(e) => {
+          e.preventDefault()
+          setDropActive(false)
+          const pos = dropPosMm(e)
+          const type = e.dataTransfer.getData(PALETTE_DND_TYPE)
+          if (type) { onPaletteDrop(type as ElType, pageIdx, pos.x, pos.y); return }
+          const f = e.dataTransfer.files?.[0]
+          if (f && f.type.startsWith('image/')) onDropFiles(pageIdx, f, pos.x, pos.y)
+        }}
       >
+        {gridOn && (
+          <div className="grid-overlay" style={{
+            backgroundImage: 'linear-gradient(to right, rgba(90,110,160,0.13) 1px, transparent 1px), linear-gradient(to bottom, rgba(90,110,160,0.13) 1px, transparent 1px)',
+            backgroundSize: `${gridPx}px ${gridPx}px`,
+          }} />
+        )}
         {showMargin && settings.marginMm > 0 && <div className="margin-box" style={{ inset: margin }} />}
         {page.elements.map((el) => {
           const isSel = sel?.page === pageIdx && sel?.id === el.id
@@ -647,6 +834,12 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
             </div>
           )
         })}
+        {dragGuides?.v.map((g) => (
+          <div key={`gv${g}`} className="smart-guide v" style={{ left: mmToPx(g, pxPerMm) }} />
+        ))}
+        {dragGuides?.h.map((g) => (
+          <div key={`gh${g}`} className="smart-guide h" style={{ top: mmToPx(g, pxPerMm) }} />
+        ))}
       </div>
     </div>
   )
