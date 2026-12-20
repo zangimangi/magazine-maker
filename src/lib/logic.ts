@@ -1,4 +1,4 @@
-import type { Binding, El, Orientation } from '../types'
+import type { Binding, BindingSide, El, MaskSpec, MasterPage, Orientation, Page, Project, WarpKind } from '../types'
 
 export const BLEED_MM = 3
 export const CUSTOM_MIN_MM = 50
@@ -202,11 +202,301 @@ export function rulerTicks(lengthMm: number, pxPerMm: number): RulerTick[] {
   return ticks
 }
 
-/** Spread pairing: returns the page indices shown for a given current page in spread mode. */
+/**
+ * Spread pairing as in a real book: the cover (page index 0) stands alone,
+ * and spreads pair (1,2), (3,4), ... Returns the page indices shown when
+ * `current` is the current page.
+ */
 export function spreadIndices(current: number, total: number): number[] {
   if (total <= 0) return []
-  const start = Math.floor(Math.min(current, total - 1) / 2) * 2
+  const c = Math.min(Math.max(current, 0), total - 1)
+  if (c === 0) return [0]
+  const start = c % 2 === 0 ? c - 1 : c
   const out = [start]
   if (start + 1 < total) out.push(start + 1)
   return out
+}
+
+/** All spreads of a book in reading order: [[0], [1,2], [3,4], ...]. Used by the web viewer. */
+export function viewerSpreads(total: number): number[][] {
+  const spreads: number[][] = []
+  if (total <= 0) return spreads
+  spreads.push([0])
+  for (let i = 1; i < total; i += 2) {
+    spreads.push(i + 1 < total ? [i, i + 1] : [i])
+  }
+  return spreads
+}
+
+// ---- Adobe-style operation helpers ----
+
+/** Arrow-key nudge distance in mm (Shift = 10x). */
+export function nudgeStep(shift: boolean): number {
+  return shift ? 5 : 0.5
+}
+
+/** Snap an angle to the nearest 15 degrees (Shift+rotate). */
+export function snapAngle15(deg: number): number {
+  return Math.round(deg / 15) * 15
+}
+
+/** Convert spread-level guide positions to page-local snap targets for a page starting at originMm. */
+export function guideLocalTargets(guides: number[], originMm: number, sizeMm: number): number[] {
+  return guides.map((g) => Math.round((g - originMm) * 100) / 100).filter((v) => v >= 0 && v <= sizeMm)
+}
+
+// ---- master (parent) pages ----
+
+/** Fill in fields added after v0.2.0 so older saved projects load unchanged in shape. */
+export function normalizeProject(p: Project): Project {
+  return {
+    ...p,
+    masters: Array.isArray(p.masters) ? p.masters : [],
+    guidesV: Array.isArray(p.guidesV) ? p.guidesV : [],
+    guidesH: Array.isArray(p.guidesH) ? p.guidesH : [],
+    pages: p.pages.map((pg) => ({ ...pg, masterId: pg.masterId ?? null })),
+  }
+}
+
+export function masterById(masters: MasterPage[] | undefined, id: string | null | undefined): MasterPage | null {
+  if (!id || !masters) return null
+  return masters.find((m) => m.id === id) ?? null
+}
+
+/**
+ * Elements actually shown on a page: the applied master's elements first
+ * (locked, with page-number placeholders replaced by the 1-based page number),
+ * then the page's own elements. Returns fresh objects; inputs are not mutated.
+ */
+export function resolvePageElements(page: Page, masters: MasterPage[] | undefined, pageIndex: number): El[] {
+  const master = masterById(masters, page.masterId)
+  const base: El[] = master
+    ? master.elements.map((e) => ({
+        ...e,
+        locked: true,
+        ...(e.type === 'pagenum' ? { text: String(pageIndex + 1) } : {}),
+      }))
+    : []
+  return [...base, ...page.elements.map((e) => ({ ...e }))]
+}
+
+// ---- web export ----
+
+/** Longest edge (px) for images embedded in the exported web viewer. */
+export const WEB_IMAGE_MAX_EDGE = 1600
+
+/** Target pixel size when compressing an image for the web viewer (aspect preserved, never upscaled). */
+export function webImageSize(naturalW: number, naturalH: number, maxEdge: number = WEB_IMAGE_MAX_EDGE): { w: number; h: number } {
+  if (naturalW <= 0 || naturalH <= 0) return { w: 0, h: 0 }
+  const scale = Math.min(1, maxEdge / Math.max(naturalW, naturalH))
+  return { w: Math.max(1, Math.round(naturalW * scale)), h: Math.max(1, Math.round(naturalH * scale)) }
+}
+
+/** Download file name for the web export, derived from the project name. */
+export function exportFileName(projectName: string): string {
+  const base = projectName.trim().replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, '_') || 'magazine'
+  return `${base}.html`
+}
+
+// ---- text warp & photo mask (shared by the editor and the web viewer) ----
+
+const f2 = (n: number) => Math.round(n * 100) / 100
+
+/**
+ * SVG path (in mm coordinates of the element box) that warped text follows.
+ * strength is 0..100. Used identically by the editor and the web viewer.
+ */
+export function warpPath(kind: WarpKind, strength: number, w: number, h: number): string {
+  const t = Math.min(100, Math.max(0, strength)) / 100
+  switch (kind) {
+    case 'arch-up': {
+      const base = h * 0.78
+      const bend = t * h * 0.9
+      return `M 0 ${f2(base)} Q ${f2(w / 2)} ${f2(base - 2 * bend)} ${f2(w)} ${f2(base)}`
+    }
+    case 'arch-down': {
+      const base = h * 0.22
+      const bend = t * h * 0.9
+      return `M 0 ${f2(base)} Q ${f2(w / 2)} ${f2(base + 2 * bend)} ${f2(w)} ${f2(base)}`
+    }
+    case 'wave': {
+      const cy = h / 2
+      const a = t * (h / 2)
+      return `M 0 ${f2(cy)} Q ${f2(w / 4)} ${f2(cy - 2 * a)} ${f2(w / 2)} ${f2(cy)} T ${f2(w)} ${f2(cy)}`
+    }
+    case 'circle': {
+      const r = (Math.min(w, h) / 2) * (1 - 0.5 * t)
+      const cx = w / 2
+      const cy = h / 2
+      return `M ${f2(cx)} ${f2(cy - r)} A ${f2(r)} ${f2(r)} 0 1 1 ${f2(cx)} ${f2(cy + r)} A ${f2(r)} ${f2(r)} 0 1 1 ${f2(cx)} ${f2(cy - r)}`
+    }
+  }
+}
+
+/** CSS clip-path for a photo mask, relative to the element box (percent-based, so it scales anywhere). */
+export function maskClipPath(mask: MaskSpec, w: number, h: number): string {
+  switch (mask.shape) {
+    case 'circle':
+      return 'circle(50% at 50% 50%)'
+    case 'ellipse':
+      return 'ellipse(50% 50% at 50% 50%)'
+    case 'rounded': {
+      const r = Math.min(Math.max(mask.radiusMm ?? 5, 0), Math.min(w, h) / 2)
+      if (w <= 0 || h <= 0) return 'inset(0)'
+      return `inset(0 round ${f2((r / w) * 100)}% / ${f2((r / h) * 100)}%)`
+    }
+    case 'star': {
+      const pts: string[] = []
+      for (let i = 0; i < 10; i++) {
+        const ang = ((-90 + i * 36) * Math.PI) / 180
+        const rad = i % 2 === 0 ? 50 : 19.1
+        pts.push(`${f2(50 + rad * Math.cos(ang))}% ${f2(50 + rad * Math.sin(ang))}%`)
+      }
+      return `polygon(${pts.join(', ')})`
+    }
+  }
+}
+
+export function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+export interface ViewerInput {
+  title: string
+  widthMm: number
+  heightMm: number
+  bindingSide: BindingSide
+  /** Resolved elements per page (masters applied, page numbers substituted). */
+  pages: El[][]
+}
+
+function viewerElHtml(el: El, pageW: number, pageH: number): string {
+  const pct = (v: number, total: number) => `${((v / total) * 100).toFixed(4)}%`
+  const base = `position:absolute;left:${pct(el.x, pageW)};top:${pct(el.y, pageH)};width:${pct(el.w, pageW)};height:${el.type === 'line' ? '2px' : pct(el.h, pageH)};transform:rotate(${el.rotation}deg);`
+  switch (el.type) {
+    case 'image': {
+      if (!el.src) return ''
+      const clip = el.mask ? `clip-path:${maskClipPath(el.mask, el.w, el.h)};` : ''
+      const scale = el.imgScale ?? 1
+      const hasTransform = (el.imgX ?? 0) !== 0 || (el.imgY ?? 0) !== 0 || scale !== 1
+      const transform = hasTransform
+        ? `transform:translate(${f2(((el.imgX ?? 0) / Math.max(el.w, 0.01)) * 100)}%,${f2(((el.imgY ?? 0) / Math.max(el.h, 0.01)) * 100)}%) scale(${scale});`
+        : ''
+      return `<div style="${base}${clip}overflow:hidden"><img src="${el.src}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;${transform}"></div>`
+    }
+    case 'rect':
+      return `<div style="${base}background:${el.fill ?? '#ccc'}"></div>`
+    case 'ellipse':
+      return `<div style="${base}background:${el.fill ?? '#ccc'};border-radius:50%"></div>`
+    case 'line':
+      return `<div style="${base}background:${el.stroke ?? '#222'}"></div>`
+    case 'text':
+    case 'pagenum': {
+      if (el.type === 'text' && el.warp) {
+        const d = warpPath(el.warp.kind, el.warp.strength, el.w, el.h)
+        const fs = ptToMm(el.fontSizePt ?? 14).toFixed(3)
+        const pid = `wp-${el.id.replace(/[^a-zA-Z0-9_-]/g, '')}`
+        return `<div style="${base}"><svg viewBox="0 0 ${el.w} ${el.h}" width="100%" height="100%" style="display:block;overflow:visible"><defs><path id="${pid}" d="${d}" fill="none"></path></defs><text font-size="${fs}" font-weight="${el.bold ? 700 : 400}" fill="${el.color ?? '#222'}"><textPath href="#${pid}" startOffset="50%" text-anchor="middle">${escapeHtml(el.text ?? '')}</textPath></text></svg></div>`
+      }
+      const fsCqw = ((ptToMm(el.fontSizePt ?? 14) / pageW) * 100).toFixed(3)
+      return `<div style="${base}font-size:${fsCqw}cqw;font-weight:${el.bold ? 700 : 400};color:${el.color ?? '#222'};white-space:pre-wrap;word-break:break-word;line-height:1.4;overflow:hidden">${escapeHtml(el.text ?? '')}</div>`
+    }
+  }
+}
+
+/**
+ * Build the standalone, view-only web photo-book HTML: cover alone, then
+ * two-page spreads, with page-turn controls. Images must already be
+ * compressed data URLs inside the elements' `src`.
+ */
+export function buildViewerHtml(input: ViewerInput): string {
+  const { widthMm: W, heightMm: H, bindingSide } = input
+  const spreads = viewerSpreads(input.pages.length)
+  const pageHtml = (pi: number) =>
+    `<div class="page" style="aspect-ratio:${W}/${H};container-type:inline-size">` +
+    input.pages[pi].map((el) => viewerElHtml(el, W, H)).join('') +
+    '</div>'
+  const views = spreads
+    .map((sp) => {
+      const ordered = bindingSide === 'right' && sp.length === 2 ? [...sp].reverse() : sp
+      return `<section class="view">${ordered.map(pageHtml).join('')}</section>`
+    })
+    .join('\n')
+  const title = escapeHtml(input.title)
+  return `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f5f5f6;color:#222;font-family:-apple-system,BlinkMacSystemFont,'Hiragino Kaku Gothic ProN','Noto Sans JP',sans-serif}
+header{display:flex;align-items:center;justify-content:space-between;padding:10px 16px;background:#fff;border-bottom:1px solid #e2e2e6}
+header h1{font-size:14px;font-weight:600;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header .count{font-size:12px;color:#888;flex:none;margin-left:12px}
+main{display:flex;align-items:center;justify-content:center;padding:20px 12px 76px;min-height:calc(100vh - 45px)}
+.view{display:none;gap:10px;justify-content:center;width:100%}
+.view.active{display:flex}
+.view .page{flex:1 1 0;min-width:0}
+.view .page:only-child{flex:0 1 auto;width:min(92vw,calc((100vh - 160px)*${(W / H).toFixed(4)}))}
+.page{position:relative;background:#fff;box-shadow:0 1px 8px rgba(0,0,0,.16);overflow:hidden}
+nav{position:fixed;left:0;right:0;bottom:0;display:flex;align-items:center;justify-content:space-between;padding:12px 16px;background:rgba(255,255,255,.94);border-top:1px solid #e2e2e6}
+nav button{font:inherit;font-size:13px;padding:8px 18px;background:#fff;border:1px solid #d8d8dc;border-radius:6px;cursor:pointer;color:#222}
+nav button:disabled{opacity:.35;cursor:default}
+nav .pos{font-size:12px;color:#888}
+</style>
+</head>
+<body>
+<header><h1>${title}</h1><span class="count">${input.pages.length}ページ</span></header>
+<main>
+${views}
+</main>
+<nav>
+${bindingSide === 'right'
+    ? '<button id="nextBtn" type="button">次へ</button><span class="pos" id="pos"></span><button id="prevBtn" type="button">前へ</button>'
+    : '<button id="prevBtn" type="button">前へ</button><span class="pos" id="pos"></span><button id="nextBtn" type="button">次へ</button>'}
+</nav>
+<script>
+var views = document.querySelectorAll('.view');
+var idx = 0;
+var labels = ${JSON.stringify(spreads.map((sp) => sp.map((i) => i + 1)))};
+var prevBtn = document.getElementById('prevBtn');
+var nextBtn = document.getElementById('nextBtn');
+var pos = document.getElementById('pos');
+function show(i) {
+  idx = Math.max(0, Math.min(views.length - 1, i));
+  views.forEach(function (v, j) { v.classList.toggle('active', j === idx); });
+  var pages = labels[idx];
+  pos.textContent = pages.length === 2 ? pages[0] + ' - ' + pages[1] + ' ページ' : pages[0] + ' ページ';
+  prevBtn.disabled = idx === 0;
+  nextBtn.disabled = idx === views.length - 1;
+}
+prevBtn.addEventListener('click', function () { show(idx - 1); });
+nextBtn.addEventListener('click', function () { show(idx + 1); });
+document.addEventListener('keydown', function (e) {
+  var nextKey = ${bindingSide === 'right' ? "'ArrowLeft'" : "'ArrowRight'"};
+  var prevKey = ${bindingSide === 'right' ? "'ArrowRight'" : "'ArrowLeft'"};
+  if (e.key === nextKey) show(idx + 1);
+  if (e.key === prevKey) show(idx - 1);
+});
+var touchX = null;
+document.addEventListener('touchstart', function (e) { touchX = e.changedTouches[0].clientX; }, { passive: true });
+document.addEventListener('touchend', function (e) {
+  if (touchX === null) return;
+  var dx = e.changedTouches[0].clientX - touchX;
+  touchX = null;
+  if (Math.abs(dx) < 40) return;
+  var forward = ${bindingSide === 'right' ? 'dx > 0' : 'dx < 0'};
+  show(forward ? idx + 1 : idx - 1);
+}, { passive: true });
+show(0);
+</script>
+</body>
+</html>
+`
 }

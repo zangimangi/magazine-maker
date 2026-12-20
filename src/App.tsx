@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Binding, BindingSide, El, ElType, Orientation, Page, Project, Settings } from './types'
+import type { Binding, BindingSide, El, ElType, MasterPage, Orientation, Page, Project, Settings } from './types'
 import {
   BLEED_MM,
   GRID_MM,
@@ -7,24 +7,35 @@ import {
   SIZE_PRESETS,
   addUnit,
   applyOrientation,
+  buildViewerHtml,
   clampCustomSize,
+  exportFileName,
+  guideLocalTargets,
+  maskClipPath,
+  masterById,
   mmToPx,
+  normalizeProject,
+  nudgeStep,
   pageRule,
   paperById,
   ptToMm,
+  resolvePageElements,
   roundToValid,
   rulerTicks,
+  snapAngle15,
   snapGridValue,
   snapMove,
   snapTargets,
   spineWidthMm,
   spreadIndices,
   validatePageCount,
+  warpPath,
+  webImageSize,
   type SnapTargets,
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
 
-const VERSION = 'v0.2.0'
+const VERSION = 'v0.3.0'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
@@ -44,6 +55,7 @@ const I = {
   rect: 'M4 6h16v12H4z',
   ellipse: 'M12 5c5 0 8 3.1 8 7s-3 7-8 7-8-3.1-8-7 3-7 8-7z',
   line: 'M4 20L20 4',
+  pagenum: 'M9 4L7 20 M17 4l-2 16 M4 9h17 M3 15h17',
   undo: 'M8 5L3 10l5 5 M3 10h11a6 6 0 0 1 0 12h-3',
   redo: 'M16 5l5 5-5 5 M21 10H10a6 6 0 0 0 0 12h3',
   plus: 'M12 5v14M5 12h14',
@@ -101,6 +113,7 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
       name: name.trim() || '無題の雑誌',
       settings,
       pages: Array.from({ length: count }, blankPage),
+      masters: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     }
@@ -110,12 +123,22 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
   }
 
   const duplicate = async (p: Project) => {
-    const copy = clone(p)
+    const copy = normalizeProject(clone(p))
     copy.id = uid()
     copy.name = p.name + ' のコピー'
     copy.createdAt = Date.now()
     copy.updatedAt = Date.now()
-    copy.pages.forEach((pg) => { pg.id = uid(); pg.elements.forEach((e) => (e.id = uid())) })
+    const masterIdMap = new Map<string, string>()
+    copy.masters = (copy.masters ?? []).map((m) => {
+      const nm: MasterPage = { ...m, id: uid(), elements: m.elements.map((e) => ({ ...e, id: uid() })) }
+      masterIdMap.set(m.id, nm.id)
+      return nm
+    })
+    copy.pages.forEach((pg) => {
+      pg.id = uid()
+      pg.elements.forEach((e) => (e.id = uid()))
+      pg.masterId = pg.masterId ? masterIdMap.get(pg.masterId) ?? null : null
+    })
     await saveProject(copy)
     await onChanged()
   }
@@ -205,8 +228,9 @@ function Home({ projects, onOpen, onChanged }: { projects: Project[] | null; onO
   )
 }
 
-const EL_TYPE_LABEL: Record<ElType, string> = { image: '画像', text: 'テキスト', rect: '矩形', ellipse: '円', line: '線' }
+const EL_TYPE_LABEL: Record<ElType, string> = { image: '画像', text: 'テキスト', rect: '矩形', ellipse: '円', line: '線', pagenum: 'ページ番号' }
 function layerName(el: El): string {
+  if (el.type === 'pagenum') return 'ページ番号'
   if (el.type === 'text') {
     const t = (el.text ?? '').split('\n')[0].trim()
     return t ? `テキスト：${t.slice(0, 10)}` : 'テキスト'
@@ -218,8 +242,11 @@ function layerName(el: El): string {
 interface Sel { page: number; id: string }
 
 function Editor({ initial, onClose }: { initial: Project; onClose: () => void }) {
-  const [project, setProject] = useState<Project>(() => clone(initial))
+  const [project, setProject] = useState<Project>(() => normalizeProject(clone(initial)))
   const [pageIdx, setPageIdx] = useState(0)
+  const [editingMasterId, setEditingMasterId] = useState<string | null>(null)
+  const [msel, setMsel] = useState<string | null>(null)
+  const [exporting, setExporting] = useState(false)
   const [spread, setSpread] = useState(true)
   const [zoom, setZoom] = useState(1)
   const [sel, setSel] = useState<Sel | null>(null)
@@ -231,6 +258,16 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [gridOn, setGridOn] = useState(false)
   const [gridSnap, setGridSnap] = useState(false)
   const [editingText, setEditingText] = useState<string | null>(null)
+  const [maskEditId, setMaskEditId] = useState<string | null>(null)
+  const [tool, setTool] = useState<'select' | ElType>('select')
+  const [spaceDown, setSpaceDown] = useState(false)
+  const [selectedGuide, setSelectedGuide] = useState<{ axis: 'v' | 'h'; index: number } | null>(null)
+  const [dragGuide, setDragGuide] = useState<{ axis: 'v' | 'h'; mm: number } | null>(null)
+  const canvasWrapRef = useRef<HTMLDivElement>(null)
+  const spreadRowRef = useRef<HTMLDivElement>(null)
+  const pxPerMmRef = useRef(2.2)
+  const bleedPxRef = useRef(0)
+  const spreadWidthMmRef = useRef(0)
   const pendingImg = useRef<{ page: number; x: number; y: number } | null>(null)
   const undoRef = useRef<string[]>([])
   const redoRef = useRef<string[]>([])
@@ -239,6 +276,8 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const s = project.settings
+  const masters = project.masters ?? []
+  const editingMaster = masterById(masters, editingMasterId)
   const pxPerMm = 2.2 * zoom
   const warnings = useMemo(() => validatePageCount(s.binding, project.pages.length), [s.binding, project.pages.length])
   const spine = s.binding === 'perfect' ? spineWidthMm(project.pages.length, s.paperId) : 0
@@ -260,8 +299,9 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     const prev = undoRef.current.pop()
     if (!prev) return
     redoRef.current.push(JSON.stringify(project))
-    setProject(JSON.parse(prev) as Project)
+    setProject(normalizeProject(JSON.parse(prev) as Project))
     setSel(null)
+    setMsel(null)
     force((n) => n + 1)
   }, [project])
 
@@ -269,8 +309,9 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     const next = redoRef.current.pop()
     if (!next) return
     undoRef.current.push(JSON.stringify(project))
-    setProject(JSON.parse(next) as Project)
+    setProject(normalizeProject(JSON.parse(next) as Project))
     setSel(null)
+    setMsel(null)
     force((n) => n + 1)
   }, [project])
 
@@ -289,40 +330,165 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     })
   }, [])
 
+  const updateMasterEl = useCallback((masterId: string, id: string, patch: Partial<El>, record = false) => {
+    setProject((cur) => {
+      if (record) {
+        undoRef.current.push(JSON.stringify(cur))
+        if (undoRef.current.length > 60) undoRef.current.shift()
+        redoRef.current = []
+      }
+      const next = clone(cur)
+      const el = next.masters?.find((m) => m.id === masterId)?.elements.find((e) => e.id === id)
+      if (!el) return cur
+      Object.assign(el, patch)
+      return next
+    })
+  }, [])
+
   const selectedEl = sel ? project.pages[sel.page]?.elements.find((e) => e.id === sel.id) ?? null : null
+  const selectedMasterEl = editingMaster && msel ? editingMaster.elements.find((e) => e.id === msel) ?? null : null
 
   const deleteSelected = useCallback(() => {
+    if (editingMaster) {
+      if (!msel) return
+      snapshot()
+      const next = clone(project)
+      const m = next.masters?.find((mm) => mm.id === editingMaster.id)
+      if (!m) return
+      m.elements = m.elements.filter((e) => e.id !== msel)
+      setProject(next)
+      setMsel(null)
+      return
+    }
     if (!sel) return
     snapshot()
     const next = clone(project)
     next.pages[sel.page].elements = next.pages[sel.page].elements.filter((e) => e.id !== sel.id)
     setProject(next)
     setSel(null)
-  }, [sel, project, snapshot])
+  }, [sel, project, snapshot, editingMaster, msel])
+
+  const deleteGuide = useCallback((g: { axis: 'v' | 'h'; index: number }) => {
+    snapshot()
+    setProject((cur) => {
+      const next = clone(cur)
+      if (g.axis === 'v') next.guidesV = (next.guidesV ?? []).filter((_, i) => i !== g.index)
+      else next.guidesH = (next.guidesH ?? []).filter((_, i) => i !== g.index)
+      return next
+    })
+    setSelectedGuide(null)
+  }, [snapshot])
+
+  const fitZoom = useCallback(() => {
+    const wrap = canvasWrapRef.current
+    if (!wrap) return
+    const count = editingMaster ? 1 : spread ? spreadIndices(pageIdx, project.pages.length).length : 1
+    const totalWmm = count * s.widthMm + (count - 1) * 5 + BLEED_MM * 2
+    const totalHmm = s.heightMm + BLEED_MM * 2
+    const ppm = Math.min((wrap.clientWidth - 56) / totalWmm, (wrap.clientHeight - 56) / totalHmm)
+    setZoom(Math.min(3, Math.max(0.3, Math.round((ppm / 2.2) * 100) / 100)))
+  }, [editingMaster, spread, pageIdx, project.pages.length, s.widthMm, s.heightMm])
+
+  // Ctrl/Cmd + wheel zoom (native listener: React wheel handlers are passive at the root)
+  useEffect(() => {
+    const wrap = canvasWrapRef.current
+    if (!wrap) return
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault()
+        setZoom((z) => Math.min(3, Math.max(0.3, Math.round(z * (e.deltaY < 0 ? 1.1 : 0.9) * 100) / 100)))
+      }
+    }
+    wrap.addEventListener('wheel', onWheel, { passive: false })
+    return () => wrap.removeEventListener('wheel', onWheel)
+  }, [])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo() }
-      if ((e.key === 'Delete' || e.key === 'Backspace') && sel && editingText === null) {
-        const tag = (e.target as HTMLElement).tagName
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA') { e.preventDefault(); deleteSelected() }
+      const target = e.target as HTMLElement
+      const tag = target.tagName
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return }
+      if (e.key === 'Escape') {
+        if (editingText !== null) { setEditingText(null); target.blur?.(); return }
+        if (typing) return
+        if (maskEditId) { setMaskEditId(null); return }
+        setSel(null); setMsel(null); setSelectedGuide(null); setTool('select')
+        return
+      }
+      if (e.key === ' ' && !typing) { e.preventDefault(); setSpaceDown(true); return }
+      if (typing) return
+      if ((e.metaKey || e.ctrlKey) && (e.key === '+' || e.key === '=')) { e.preventDefault(); setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2))); return }
+      if ((e.metaKey || e.ctrlKey) && e.key === '-') { e.preventDefault(); setZoom((z) => Math.max(0.3, +(z - 0.1).toFixed(2))); return }
+      if ((e.metaKey || e.ctrlKey) && e.key === '0') { e.preventDefault(); fitZoom(); return }
+      if (e.key.startsWith('Arrow')) {
+        const el = editingMaster ? selectedMasterEl : selectedEl
+        if (!el) return
+        e.preventDefault()
+        const step = nudgeStep(e.shiftKey)
+        const patch: Partial<El> = {}
+        if (e.key === 'ArrowLeft') patch.x = round2(el.x - step)
+        if (e.key === 'ArrowRight') patch.x = round2(el.x + step)
+        if (e.key === 'ArrowUp') patch.y = round2(el.y - step)
+        if (e.key === 'ArrowDown') patch.y = round2(el.y + step)
+        snapshot()
+        if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
+        else if (sel) updateEl(sel.page, sel.id, patch)
+        return
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (selectedGuide) { e.preventDefault(); deleteGuide(selectedGuide); return }
+        if (sel || msel) { e.preventDefault(); deleteSelected() }
+        return
+      }
+      if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+        const k = e.key.toLowerCase()
+        if (k === 'v') setTool('select')
+        else if (k === 't') setTool('text')
+        else if (k === 'm') setTool('rect')
+        else if (k === 'l') setTool('ellipse')
+        else if (k === 'p') setTool('pagenum')
+        else if (e.key === '\\' || e.key === '¥') setTool('line')
       }
     }
+    const onKeyUp = (e: KeyboardEvent) => { if (e.key === ' ') setSpaceDown(false) }
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [sel, editingText, undo, redo, deleteSelected])
+    window.addEventListener('keyup', onKeyUp)
+    return () => { window.removeEventListener('keydown', onKey); window.removeEventListener('keyup', onKeyUp) }
+  }, [sel, msel, editingText, maskEditId, selectedGuide, undo, redo, deleteSelected, deleteGuide, editingMaster, selectedEl, selectedMasterEl, snapshot, updateEl, updateMasterEl, fitZoom])
 
   const addEl = (el: El, page = pageIdx) => {
     snapshot()
-    const next = clone(project)
-    next.pages[page].elements.push(el)
-    setProject(next)
+    setProject((cur) => {
+      const next = clone(cur)
+      next.pages[page]?.elements.push(el)
+      return next
+    })
     setSel({ page, id: el.id })
+  }
+
+  const addMasterEl = (el: El) => {
+    if (!editingMaster) return
+    const mid = editingMaster.id
+    snapshot()
+    setProject((cur) => {
+      const next = clone(cur)
+      next.masters?.find((m) => m.id === mid)?.elements.push(el)
+      return next
+    })
+    setMsel(el.id)
+  }
+
+  /** Add to the master being edited, or to a page when not editing a master. */
+  const addAnyEl = (el: El, page = pageIdx) => {
+    if (editingMaster) addMasterEl(el)
+    else addEl(el, page)
   }
 
   const makeEl = (type: ElType): El => {
     switch (type) {
       case 'text': return { id: uid(), type, x: 20, y: 20, w: 80, h: 15, rotation: 0, text: 'テキスト', fontSizePt: 14, bold: false, color: '#222222' }
+      case 'pagenum': return { id: uid(), type, x: 20, y: 20, w: 20, h: 10, rotation: 0, fontSizePt: 10, bold: false, color: '#222222' }
       case 'rect': return { id: uid(), type, x: 20, y: 20, w: 60, h: 40, rotation: 0, fill: '#dbe7ff' }
       case 'ellipse': return { id: uid(), type, x: 20, y: 20, w: 50, h: 50, rotation: 0, fill: '#dbe7ff' }
       case 'line': return { id: uid(), type, x: 20, y: 30, w: 70, h: 0, rotation: 0, stroke: '#222222' }
@@ -330,46 +496,57 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     }
   }
 
-  const addText = () => addEl(makeEl('text'))
-  const addRect = () => addEl(makeEl('rect'))
-  const addEllipse = () => addEl(makeEl('ellipse'))
-  const addLine = () => addEl(makeEl('line'))
+  const addText = () => addAnyEl(makeEl('text'))
+  const addRect = () => addAnyEl(makeEl('rect'))
+  const addEllipse = () => addAnyEl(makeEl('ellipse'))
+  const addLine = () => addAnyEl(makeEl('line'))
+  const addPageNum = () => addAnyEl(makeEl('pagenum'))
 
   /** Add an element of the given type so its center lands on (cxMm, cyMm) of the given page. */
   const addElAt = (type: ElType, page: number, cxMm: number, cyMm: number) => {
     const el = makeEl(type)
     el.x = round2(Math.min(Math.max(cxMm - el.w / 2, 0), Math.max(0, s.widthMm - el.w)))
     el.y = round2(Math.min(Math.max(cyMm - el.h / 2, 0), Math.max(0, s.heightMm - el.h)))
-    addEl(el, page)
+    addAnyEl(el, page)
   }
 
-  const placeImage = (f: File, at?: { page: number; x: number; y: number }) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const src = String(reader.result)
-      const img = new Image()
-      img.onload = () => {
-        const maxW = s.widthMm - 20
-        const maxH = s.heightMm - 20
-        let w = maxW
-        let h = (w * img.naturalHeight) / img.naturalWidth
-        if (h > maxH) { h = maxH; w = (h * img.naturalWidth) / img.naturalHeight }
-        const page = at?.page ?? pageIdx
-        const cx = at?.x ?? s.widthMm / 2
-        const cy = at?.y ?? s.heightMm / 2
-        const x = Math.min(Math.max(cx - w / 2, 0), Math.max(0, s.widthMm - w))
-        const y = Math.min(Math.max(cy - h / 2, 0), Math.max(0, s.heightMm - h))
-        addEl({ id: uid(), type: 'image', x: round2(x), y: round2(y), w: round2(w), h: round2(h), rotation: 0, src }, page)
+  const loadImageEl = (f: File, cx: number, cy: number): Promise<El | null> =>
+    new Promise((resolve) => {
+      const reader = new FileReader()
+      reader.onload = () => {
+        const src = String(reader.result)
+        const img = new Image()
+        img.onload = () => {
+          const maxW = s.widthMm - 20
+          const maxH = s.heightMm - 20
+          let w = maxW
+          let h = (w * img.naturalHeight) / img.naturalWidth
+          if (h > maxH) { h = maxH; w = (h * img.naturalWidth) / img.naturalHeight }
+          const x = Math.min(Math.max(cx - w / 2, 0), Math.max(0, s.widthMm - w))
+          const y = Math.min(Math.max(cy - h / 2, 0), Math.max(0, s.heightMm - h))
+          resolve({ id: uid(), type: 'image', x: round2(x), y: round2(y), w: round2(w), h: round2(h), rotation: 0, src })
+        }
+        img.onerror = () => resolve(null)
+        img.src = src
       }
-      img.src = src
+      reader.onerror = () => resolve(null)
+      reader.readAsDataURL(f)
+    })
+
+  /** Place one or more image files in order, cascading by 8mm when several are given. */
+  const placeImages = async (files: File[], at?: { page: number; x: number; y: number }) => {
+    for (let i = 0; i < files.length; i++) {
+      const cx = (at?.x ?? s.widthMm / 2) + i * 8
+      const cy = (at?.y ?? s.heightMm / 2) + i * 8
+      const el = await loadImageEl(files[i], cx, cy)
+      if (el) addAnyEl(el, at?.page ?? pageIdx)
     }
-    reader.readAsDataURL(f)
   }
 
-  const onImageFile = (f: File) => {
+  const onImageFiles = (files: File[]) => {
     const at = pendingImg.current ?? undefined
     pendingImg.current = null
-    placeImage(f, at)
+    void placeImages(files, at)
   }
 
   /** Palette item dropped on a page. Images go through the file picker, placed at the drop point. */
@@ -382,7 +559,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     addElAt(type, page, xMm, yMm)
   }
 
-  const onDropFiles = (page: number, f: File, xMm: number, yMm: number) => placeImage(f, { page, x: xMm, y: yMm })
+  const onDropFiles = (page: number, files: File[], xMm: number, yMm: number) => { void placeImages(files, { page, x: xMm, y: yMm }) }
 
   const moveLayerFor = (page: number, id: string, dir: 1 | -1) => {
     const next = clone(project)
@@ -401,6 +578,15 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   }
 
   const duplicateSelected = () => {
+    if (editingMaster) {
+      if (!selectedMasterEl) return
+      const copy = clone(selectedMasterEl)
+      delete copy.locked
+      copy.id = uid()
+      copy.x += 5; copy.y += 5
+      addMasterEl(copy)
+      return
+    }
     if (!sel || !selectedEl) return
     const copy = clone(selectedEl)
     copy.id = uid()
@@ -408,9 +594,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     addEl(copy, sel.page)
   }
 
-  const align = (kind: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') => {
-    if (!sel || !selectedEl) return
-    const el = selectedEl
+  const alignPatch = (el: El, kind: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom'): Partial<El> => {
     const patch: Partial<El> = {}
     if (kind === 'left') patch.x = 0
     if (kind === 'hcenter') patch.x = round2((s.widthMm - el.w) / 2)
@@ -418,8 +602,140 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     if (kind === 'top') patch.y = 0
     if (kind === 'vcenter') patch.y = round2((s.heightMm - el.h) / 2)
     if (kind === 'bottom') patch.y = round2(s.heightMm - el.h)
+    return patch
+  }
+
+  const align = (kind: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') => {
+    if (editingMaster) {
+      if (!selectedMasterEl || !msel) return
+      snapshot()
+      updateMasterEl(editingMaster.id, msel, alignPatch(selectedMasterEl, kind))
+      return
+    }
+    if (!sel || !selectedEl) return
     snapshot()
-    updateEl(sel.page, sel.id, patch)
+    updateEl(sel.page, sel.id, alignPatch(selectedEl, kind))
+  }
+
+  const moveMasterLayerFor = (id: string, dir: 1 | -1) => {
+    if (!editingMaster) return
+    const next = clone(project)
+    const arr = next.masters?.find((m) => m.id === editingMaster.id)?.elements
+    if (!arr) return
+    const i = arr.findIndex((e) => e.id === id)
+    const j = i + dir
+    if (i < 0 || j < 0 || j >= arr.length) return
+    snapshot()
+    ;[arr[i], arr[j]] = [arr[j], arr[i]]
+    setProject(next)
+  }
+
+  // ---- master (parent) page ops ----
+  const addMaster = () => {
+    const m: MasterPage = { id: uid(), name: `親ページ${masters.length + 1}`, elements: [] }
+    snapshot()
+    const next = clone(project)
+    next.masters = [...(next.masters ?? []), m]
+    setProject(next)
+    setEditingMasterId(m.id)
+    setMsel(null)
+    setSel(null)
+  }
+  const duplicateMaster = (id: string) => {
+    const src = masterById(masters, id)
+    if (!src) return
+    snapshot()
+    const next = clone(project)
+    const copy = clone(src)
+    copy.id = uid()
+    copy.name = src.name + ' のコピー'
+    copy.elements.forEach((e) => (e.id = uid()))
+    next.masters = [...(next.masters ?? []), copy]
+    setProject(next)
+  }
+  const deleteMaster = (id: string) => {
+    const src = masterById(masters, id)
+    if (!src) return
+    if (!confirm(`親ページ「${src.name}」を削除しますか？適用中のページからは解除されます。`)) return
+    snapshot()
+    const next = clone(project)
+    next.masters = (next.masters ?? []).filter((m) => m.id !== id)
+    next.pages.forEach((pg) => { if (pg.masterId === id) pg.masterId = null })
+    setProject(next)
+    if (editingMasterId === id) { setEditingMasterId(null); setMsel(null) }
+  }
+  const renameMaster = (id: string, name: string) => {
+    setProject((cur) => {
+      const next = clone(cur)
+      const m = next.masters?.find((mm) => mm.id === id)
+      if (m) m.name = name
+      return next
+    })
+  }
+  const applyMasterToPage = (page: number, masterId: string | null) => {
+    snapshot()
+    const next = clone(project)
+    next.pages[page].masterId = masterId
+    setProject(next)
+  }
+  const enterMaster = (id: string) => {
+    setEditingMasterId(id)
+    setMsel(null)
+    setSel(null)
+    setMaskEditId(null)
+  }
+  const exitMaster = () => {
+    setEditingMasterId(null)
+    setMsel(null)
+    setMaskEditId(null)
+  }
+
+  // ---- web export ----
+  const compressImageForWeb = (src: string): Promise<string> =>
+    new Promise((resolve) => {
+      const img = new Image()
+      img.onload = () => {
+        const { w, h } = webImageSize(img.naturalWidth, img.naturalHeight)
+        if (w === img.naturalWidth && h === img.naturalHeight && src.startsWith('data:image/jpeg')) { resolve(src); return }
+        const canvas = document.createElement('canvas')
+        canvas.width = w
+        canvas.height = h
+        const ctx = canvas.getContext('2d')
+        if (!ctx) { resolve(src); return }
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, w, h)
+        ctx.drawImage(img, 0, 0, w, h)
+        resolve(canvas.toDataURL('image/jpeg', 0.82))
+      }
+      img.onerror = () => resolve(src)
+      img.src = src
+    })
+
+  const exportWeb = async () => {
+    if (exporting) return
+    setExporting(true)
+    try {
+      const srcs = new Set<string>()
+      const collect = (els: El[]) => els.forEach((e) => { if (e.type === 'image' && e.src) srcs.add(e.src) })
+      project.pages.forEach((pg) => collect(pg.elements))
+      masters.forEach((m) => collect(m.elements))
+      const map = new Map<string, string>()
+      for (const src of srcs) map.set(src, await compressImageForWeb(src))
+      const pages = project.pages.map((pg, i) =>
+        resolvePageElements(pg, masters, i).map((e) =>
+          e.type === 'image' && e.src ? { ...e, src: map.get(e.src) ?? e.src } : e,
+        ),
+      )
+      const html = buildViewerHtml({ title: project.name, widthMm: s.widthMm, heightMm: s.heightMm, bindingSide: s.bindingSide, pages })
+      const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = exportFileName(project.name)
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 4000)
+    } finally {
+      setExporting(false)
+    }
   }
 
   // ---- page ops ----
@@ -461,6 +777,135 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
     setPageIdx(j)
   }
 
+  // ---- Alt+drag duplicate ----
+  const altDuplicatePage = (page: number, el: El): string | null => {
+    const copy = clone(el)
+    delete copy.locked
+    copy.id = uid()
+    setProject((cur) => {
+      const next = clone(cur)
+      next.pages[page]?.elements.push(copy)
+      return next
+    })
+    setSel({ page, id: copy.id })
+    return copy.id
+  }
+  const altDuplicateMaster = (el: El): string | null => {
+    if (!editingMaster) return null
+    const mid = editingMaster.id
+    const copy = clone(el)
+    delete copy.locked
+    copy.id = uid()
+    setProject((cur) => {
+      const next = clone(cur)
+      next.masters?.find((m) => m.id === mid)?.elements.push(copy)
+      return next
+    })
+    setMsel(copy.id)
+    return copy.id
+  }
+
+  // ---- ruler guides ----
+  const spreadMmFromClientX = (clientX: number): number => {
+    const row = spreadRowRef.current
+    if (!row) return 0
+    return (clientX - row.getBoundingClientRect().left - bleedPxRef.current) / pxPerMmRef.current
+  }
+  const spreadMmFromClientY = (clientY: number): number => {
+    const row = spreadRowRef.current
+    if (!row) return 0
+    return (clientY - row.getBoundingClientRect().top - bleedPxRef.current) / pxPerMmRef.current
+  }
+  const beginGuideCreate = (axis: 'v' | 'h') => (e: React.PointerEvent) => {
+    e.preventDefault()
+    const pos = (ev: PointerEvent) => round2(axis === 'v' ? spreadMmFromClientX(ev.clientX) : spreadMmFromClientY(ev.clientY))
+    setDragGuide({ axis, mm: pos(e.nativeEvent) })
+    const move = (ev: PointerEvent) => setDragGuide({ axis, mm: pos(ev) })
+    const up = (ev: PointerEvent) => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      const mm = pos(ev)
+      setDragGuide(null)
+      const max = axis === 'v' ? spreadWidthMmRef.current : s.heightMm
+      if (mm < 0 || mm > max) return
+      snapshot()
+      setProject((cur) => {
+        const next = clone(cur)
+        if (axis === 'v') next.guidesV = [...(next.guidesV ?? []), mm]
+        else next.guidesH = [...(next.guidesH ?? []), mm]
+        return next
+      })
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+  const beginGuideMove = (axis: 'v' | 'h', index: number) => (e: React.PointerEvent) => {
+    e.stopPropagation()
+    e.preventDefault()
+    setSelectedGuide({ axis, index })
+    setSel(null)
+    setMsel(null)
+    snapshot()
+    const move = (ev: PointerEvent) => {
+      const mm = round2(axis === 'v' ? spreadMmFromClientX(ev.clientX) : spreadMmFromClientY(ev.clientY))
+      setProject((cur) => {
+        const next = clone(cur)
+        const arr = [...((axis === 'v' ? next.guidesV : next.guidesH) ?? [])]
+        if (index < 0 || index >= arr.length) return cur
+        arr[index] = mm
+        if (axis === 'v') next.guidesV = arr
+        else next.guidesH = arr
+        return next
+      })
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
+  // ---- Space+drag pan (capture phase, ahead of element drags) ----
+  const onWrapPointerDownCapture = (e: React.PointerEvent) => {
+    if (!spaceDown) return
+    e.stopPropagation()
+    e.preventDefault()
+    const wrap = canvasWrapRef.current
+    if (!wrap) return
+    const startX = e.clientX
+    const startY = e.clientY
+    const sl = wrap.scrollLeft
+    const st = wrap.scrollTop
+    const move = (ev: PointerEvent) => {
+      wrap.scrollLeft = sl - (ev.clientX - startX)
+      wrap.scrollTop = st - (ev.clientY - startY)
+    }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+    }
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
+
+  /** Click on empty page area: place with the active tool, or just deselect with the select tool. */
+  const onPagePress = (page: number, xMm: number, yMm: number) => {
+    if (tool === 'select') {
+      setSel(null)
+      setMsel(null)
+      setMaskEditId(null)
+      setSelectedGuide(null)
+      return
+    }
+    if (tool === 'image') {
+      pendingImg.current = { page, x: xMm, y: yMm }
+      fileRef.current?.click()
+      return
+    }
+    addElAt(tool, page, xMm, yMm)
+  }
+
   const visible = spread ? spreadIndices(pageIdx, project.pages.length) : [pageIdx]
   const displayPages = s.bindingSide === 'right' && visible.length === 2 ? [...visible].reverse() : visible
 
@@ -470,10 +915,15 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const pageHPx = mmToPx(s.heightMm, pxPerMm)
   const gapPx = 10
   const gapMm = (gapPx + bleedPx * 2) / pxPerMm
-  const spreadWidthMm = displayPages.length * s.widthMm + Math.max(0, displayPages.length - 1) * gapMm
-  const spreadRowW = displayPages.length * (pageWPx + bleedPx * 2) + Math.max(0, displayPages.length - 1) * gapPx
+  const canvasCount = editingMaster ? 1 : displayPages.length
+  const spreadWidthMm = canvasCount * s.widthMm + Math.max(0, canvasCount - 1) * gapMm
+  const spreadRowW = canvasCount * (pageWPx + bleedPx * 2) + Math.max(0, canvasCount - 1) * gapPx
   const spreadRowH = pageHPx + bleedPx * 2
+  pxPerMmRef.current = pxPerMm
+  bleedPxRef.current = bleedPx
+  spreadWidthMmRef.current = spreadWidthMm
   const layerPage = sel?.page ?? pageIdx
+  const panelEl = editingMaster ? selectedMasterEl : selectedEl
 
   return (
     <div className="editor">
@@ -499,6 +949,13 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           <label><input type="checkbox" checked={gridSnap} onChange={(e) => setGridSnap(e.target.checked)} />グリッド吸着</label>
         </div>
         <button className="toggle" onClick={() => setShowCover(true)}>表紙プレビュー</button>
+        <button className="toggle" onClick={() => { void exportWeb() }} disabled={exporting}>{exporting ? '書き出し中…' : 'Web書き出し'}</button>
+        {editingMaster && (
+          <span className="master-banner">
+            親ページ編集中：{editingMaster.name}
+            <button className="toggle on" onClick={exitMaster}>完了</button>
+          </span>
+        )}
         <span className="version">{VERSION}</span>
       </header>
 
@@ -509,23 +966,29 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
             draggable
             onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'image'); e.dataTransfer.effectAllowed = 'copy' }}
             onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() }}
-            onDrop={(e) => { const f = e.dataTransfer.files?.[0]; if (f) { e.preventDefault(); pendingImg.current = null; placeImage(f) } }}
+            onDrop={(e) => { const files = [...(e.dataTransfer.files ?? [])].filter((f) => f.type.startsWith('image/')); if (files.length) { e.preventDefault(); pendingImg.current = null; void placeImages(files) } }}
             onClick={() => { pendingImg.current = null; fileRef.current?.click() }}
           ><Icon d={I.image} /></button>
-          <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) onImageFile(f); e.target.value = '' }} />
-          <button title="テキストを追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'text'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addText}><Icon d={I.text} /></button>
-          <button title="矩形を追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'rect'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addRect}><Icon d={I.rect} /></button>
-          <button title="円を追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'ellipse'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addEllipse}><Icon d={I.ellipse} /></button>
-          <button title="線を追加" draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'line'); e.dataTransfer.effectAllowed = 'copy' }} onClick={addLine}><Icon d={I.line} /></button>
+          <input ref={fileRef} type="file" accept="image/jpeg,image/png,image/webp" multiple hidden onChange={(e) => { const files = [...(e.target.files ?? [])]; if (files.length) onImageFiles(files); e.target.value = '' }} />
+          <button title="テキストを追加 (T)" className={tool === 'text' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'text'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('text'); addText() }}><Icon d={I.text} /></button>
+          <button title="矩形を追加 (M)" className={tool === 'rect' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'rect'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('rect'); addRect() }}><Icon d={I.rect} /></button>
+          <button title="円を追加 (L)" className={tool === 'ellipse' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'ellipse'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('ellipse'); addEllipse() }}><Icon d={I.ellipse} /></button>
+          <button title="線を追加 (\)" className={tool === 'line' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'line'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('line'); addLine() }}><Icon d={I.line} /></button>
+          <button title="ページ番号を追加 (P)" className={tool === 'pagenum' ? 'tool-on' : ''} draggable onDragStart={(e) => { e.dataTransfer.setData(PALETTE_DND_TYPE, 'pagenum'); e.dataTransfer.effectAllowed = 'copy' }} onClick={() => { setTool('pagenum'); addPageNum() }}><Icon d={I.pagenum} /></button>
           <div className="tools-sep" />
           <button title="元に戻す" onClick={undo} disabled={undoRef.current.length === 0}><Icon d={I.undo} /></button>
           <button title="やり直し" onClick={redo} disabled={redoRef.current.length === 0}><Icon d={I.redo} /></button>
         </nav>
 
-        <div className="canvas-wrap" onPointerDown={(e) => { if (e.target === e.currentTarget) setSel(null) }}>
+        <div
+          ref={canvasWrapRef}
+          className={spaceDown ? 'canvas-wrap panning' : 'canvas-wrap'}
+          onPointerDownCapture={onWrapPointerDownCapture}
+          onPointerDown={(e) => { if (e.target === e.currentTarget) { setSel(null); setMsel(null); setMaskEditId(null); setSelectedGuide(null) } }}
+        >
           <div className="canvas-grid">
             <div className="ruler-corner" />
-            <div className="ruler ruler-top" style={{ width: spreadRowW }}>
+            <div className="ruler ruler-top" style={{ width: spreadRowW }} onPointerDown={beginGuideCreate('v')} title="ドラッグで縦ガイドを作成">
               <div className="ruler-track" style={{ left: bleedPx, width: spreadWidthMm * pxPerMm }}>
                 {rulerTicks(spreadWidthMm, pxPerMm).map((t) => (
                   <span key={t.pos} className={t.major ? 'rtick major' : 'rtick'} style={{ left: t.pos * pxPerMm }}>
@@ -534,7 +997,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                 ))}
               </div>
             </div>
-            <div className="ruler ruler-left" style={{ height: spreadRowH }}>
+            <div className="ruler ruler-left" style={{ height: spreadRowH }} onPointerDown={beginGuideCreate('h')} title="ドラッグで横ガイドを作成">
               <div className="ruler-track-v" style={{ top: bleedPx, height: pageHPx }}>
                 {rulerTicks(s.heightMm, pxPerMm).map((t) => (
                   <span key={t.pos} className={t.major ? 'rtick major' : 'rtick'} style={{ top: t.pos * pxPerMm }}>
@@ -543,91 +1006,228 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                 ))}
               </div>
             </div>
-            <div className="spread-row">
-              {displayPages.map((pi) => (
+            <div className="spread-row" ref={spreadRowRef}>
+              {(project.guidesV ?? []).map((g, i) => (
+                <div
+                  key={`gv-${i}`}
+                  className={selectedGuide?.axis === 'v' && selectedGuide.index === i ? 'user-guide v selected' : 'user-guide v'}
+                  style={{ left: bleedPx + mmToPx(g, pxPerMm) }}
+                  onPointerDown={beginGuideMove('v', i)}
+                />
+              ))}
+              {(project.guidesH ?? []).map((g, i) => (
+                <div
+                  key={`gh-${i}`}
+                  className={selectedGuide?.axis === 'h' && selectedGuide.index === i ? 'user-guide h selected' : 'user-guide h'}
+                  style={{ top: bleedPx + mmToPx(g, pxPerMm) }}
+                  onPointerDown={beginGuideMove('h', i)}
+                />
+              ))}
+              {dragGuide?.axis === 'v' && <div className="user-guide v temp" style={{ left: bleedPx + mmToPx(dragGuide.mm, pxPerMm) }} />}
+              {dragGuide?.axis === 'h' && <div className="user-guide h temp" style={{ top: bleedPx + mmToPx(dragGuide.mm, pxPerMm) }} />}
+              {editingMaster ? (
                 <PageCanvas
-                  key={project.pages[pi].id}
-                  page={project.pages[pi]}
-                  pageIdx={pi}
+                  key={editingMaster.id}
+                  page={{ id: editingMaster.id, elements: editingMaster.elements }}
+                  pageIdx={0}
                   settings={s}
                   pxPerMm={pxPerMm}
-                  sel={sel}
+                  sel={msel ? { page: 0, id: msel } : null}
                   showBleed={showBleed}
                   showMargin={showMargin}
                   snapOn={snapOn}
                   gridOn={gridOn}
                   gridSnap={gridSnap}
                   editingText={editingText}
-                  onSelect={(id) => { setPageIdx(pi); setSel(id ? { page: pi, id } : null) }}
+                  pagenumText="#"
+                  maskEditId={maskEditId}
+                  extraSnapV={guideLocalTargets(project.guidesV ?? [], 0, s.widthMm)}
+                  extraSnapH={guideLocalTargets(project.guidesH ?? [], 0, s.heightMm)}
+                  onSelect={(id) => setMsel(id)}
                   onBeginChange={snapshot}
-                  onUpdate={(id, patch) => updateEl(pi, id, patch)}
+                  onUpdate={(id, patch) => updateMasterEl(editingMaster.id, id, patch)}
                   onEditText={setEditingText}
-                  onPaletteDrop={onPaletteDrop}
-                  onDropFiles={onDropFiles}
+                  onAltDrag={altDuplicateMaster}
+                  onPagePress={(x, y) => onPagePress(pageIdx, x, y)}
+                  onPaletteDrop={(type, _page, x, y) => {
+                    if (type === 'image') { pendingImg.current = { page: pageIdx, x, y }; fileRef.current?.click(); return }
+                    addElAt(type, pageIdx, x, y)
+                  }}
+                  onDropFiles={(_page, files, x, y) => { void placeImages(files, { page: pageIdx, x, y }) }}
+                  onMaskEdit={setMaskEditId}
                 />
-              ))}
-              {spread && visible.length === 2 && showGutter && <div className="gutter-line" />}
+              ) : (
+                displayPages.map((pi, k) => {
+                  const resolved = resolvePageElements(project.pages[pi], masters, pi)
+                  const extra = resolved.slice(0, resolved.length - project.pages[pi].elements.length)
+                  const originMm = k * (s.widthMm + gapMm)
+                  return (
+                    <PageCanvas
+                      key={project.pages[pi].id}
+                      page={project.pages[pi]}
+                      pageIdx={pi}
+                      settings={s}
+                      pxPerMm={pxPerMm}
+                      sel={sel}
+                      showBleed={showBleed}
+                      showMargin={showMargin}
+                      snapOn={snapOn}
+                      gridOn={gridOn}
+                      gridSnap={gridSnap}
+                      editingText={editingText}
+                      extraElements={extra}
+                      pagenumText={String(pi + 1)}
+                      maskEditId={maskEditId}
+                      extraSnapV={guideLocalTargets(project.guidesV ?? [], originMm, s.widthMm)}
+                      extraSnapH={guideLocalTargets(project.guidesH ?? [], 0, s.heightMm)}
+                      onSelect={(id) => { setPageIdx(pi); setSel(id ? { page: pi, id } : null) }}
+                      onBeginChange={snapshot}
+                      onUpdate={(id, patch) => updateEl(pi, id, patch)}
+                      onEditText={setEditingText}
+                      onPaletteDrop={onPaletteDrop}
+                      onDropFiles={onDropFiles}
+                      onMaskEdit={setMaskEditId}
+                      onAltDrag={(el) => altDuplicatePage(pi, el)}
+                      onPagePress={(x, y) => onPagePress(pi, x, y)}
+                    />
+                  )
+                })
+              )}
+              {!editingMaster && spread && visible.length === 2 && showGutter && <div className="gutter-line" />}
             </div>
           </div>
         </div>
 
         <aside className="panel">
-          {selectedEl && sel ? (
+          {panelEl ? (
             <ElPanel
-              el={selectedEl}
-              onChange={(patch) => { snapshot(); updateEl(sel.page, sel.id, patch) }}
-              onLive={(patch) => updateEl(sel.page, sel.id, patch)}
-              onLayer={moveLayer}
+              el={panelEl}
+              onChange={(patch) => {
+                snapshot()
+                if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
+                else if (sel) updateEl(sel.page, sel.id, patch)
+              }}
+              onLive={(patch) => {
+                if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
+                else if (sel) updateEl(sel.page, sel.id, patch)
+              }}
+              onLayer={(dir) => {
+                if (editingMaster && msel) moveMasterLayerFor(msel, dir)
+                else moveLayer(dir)
+              }}
               onDuplicate={duplicateSelected}
               onDelete={deleteSelected}
               onAlign={align}
+              maskEditing={!!panelEl && maskEditId === panelEl.id}
+              onToggleMaskEdit={() => setMaskEditId((cur) => (panelEl && cur === panelEl.id ? null : panelEl?.id ?? null))}
             />
-          ) : (
+          ) : editingMaster ? (
             <div className="proj-panel">
-              <h3>プロジェクト</h3>
+              <h3>親ページ</h3>
+              <label className="field"><span>名前</span>
+                <input value={editingMaster.name} onChange={(e) => renameMaster(editingMaster.id, e.target.value)} />
+              </label>
               <dl>
-                <div><dt>サイズ</dt><dd>{s.widthMm}×{s.heightMm}mm</dd></div>
-                <div><dt>製本</dt><dd>{s.binding === 'saddle' ? '中綴じ' : '無線綴じ'} / {s.bindingSide === 'left' ? '左綴じ' : '右綴じ'}</dd></div>
-                <div><dt>ページ数</dt><dd>{project.pages.length}</dd></div>
-                {s.binding === 'perfect' && <div><dt>背幅</dt><dd>{spine}mm（{paperById(s.paperId).label}）</dd></div>}
+                <div><dt>適用ページ</dt><dd>{project.pages.filter((pg) => pg.masterId === editingMaster.id).length}ページ</dd></div>
+                <div><dt>要素</dt><dd>{editingMaster.elements.length}</dd></div>
               </dl>
-              {s.binding === 'perfect' && (
-                <label className="field"><span>紙厚</span>
-                  <select value={s.paperId} onChange={(e) => { snapshot(); setProject({ ...project, settings: { ...s, paperId: e.target.value } }) }}>
-                    {PAPER_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+              <p className="muted">親ページの要素は、適用した全ページに表示されます（適用先では編集できません）。</p>
+              <button className="primary" onClick={exitMaster}>編集を完了</button>
+            </div>
+          ) : (
+            <>
+              <div className="proj-panel">
+                <h3>プロジェクト</h3>
+                <dl>
+                  <div><dt>サイズ</dt><dd>{s.widthMm}×{s.heightMm}mm</dd></div>
+                  <div><dt>製本</dt><dd>{s.binding === 'saddle' ? '中綴じ' : '無線綴じ'} / {s.bindingSide === 'left' ? '左綴じ' : '右綴じ'}</dd></div>
+                  <div><dt>ページ数</dt><dd>{project.pages.length}</dd></div>
+                  {s.binding === 'perfect' && <div><dt>背幅</dt><dd>{spine}mm（{paperById(s.paperId).label}）</dd></div>}
+                </dl>
+                {s.binding === 'perfect' && (
+                  <label className="field"><span>紙厚</span>
+                    <select value={s.paperId} onChange={(e) => { snapshot(); setProject({ ...project, settings: { ...s, paperId: e.target.value } }) }}>
+                      {PAPER_PRESETS.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+                    </select>
+                  </label>
+                )}
+                <label className="field"><span>安全マージン mm</span>
+                  <input type="number" min={0} max={50} value={s.marginMm} onChange={(e) => setProject({ ...project, settings: { ...s, marginMm: Math.max(0, Number(e.target.value) || 0) } })} />
+                </label>
+              </div>
+              <div className="master-panel">
+                <h3>親ページ</h3>
+                {masters.length === 0 && <p className="muted">まだありません</p>}
+                {masters.map((m) => (
+                  <div key={m.id} className="layer-row">
+                    <span className="layer-name">{m.name}</span>
+                    <span className="layer-btns wide">
+                      <button title="編集" onClick={() => enterMaster(m.id)}>編集</button>
+                      <button title="複製" onClick={() => duplicateMaster(m.id)}>複製</button>
+                      <button title="削除" onClick={() => deleteMaster(m.id)}>削除</button>
+                    </span>
+                  </div>
+                ))}
+                <button className="add-master" onClick={addMaster}>＋ 親ページを追加</button>
+                <label className="field"><span>{pageIdx + 1}ページ目に適用する親ページ</span>
+                  <select
+                    value={project.pages[pageIdx].masterId ?? ''}
+                    onChange={(e) => applyMasterToPage(pageIdx, e.target.value || null)}
+                  >
+                    <option value="">なし</option>
+                    {masters.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
                   </select>
                 </label>
-              )}
-              <label className="field"><span>安全マージン mm</span>
-                <input type="number" min={0} max={50} value={s.marginMm} onChange={(e) => setProject({ ...project, settings: { ...s, marginMm: Math.max(0, Number(e.target.value) || 0) } })} />
-              </label>
-            </div>
+              </div>
+            </>
           )}
           <div className="layer-panel">
-            <h3>レイヤー（{layerPage + 1}ページ目）</h3>
-            {project.pages[layerPage].elements.length === 0 && <p className="muted">要素なし</p>}
-            {[...project.pages[layerPage].elements].reverse().map((el) => {
-              const active = sel?.page === layerPage && sel?.id === el.id
-              return (
-                <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => { setPageIdx(layerPage); setSel({ page: layerPage, id: el.id }) }}>
-                  <span className="layer-name">{layerName(el)}</span>
-                  <span className="layer-btns">
-                    <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, 1) }}>↑</button>
-                    <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, -1) }}>↓</button>
-                  </span>
-                </div>
-              )
-            })}
+            {editingMaster ? (
+              <>
+                <h3>レイヤー（親ページ：{editingMaster.name}）</h3>
+                {editingMaster.elements.length === 0 && <p className="muted">要素なし</p>}
+                {[...editingMaster.elements].reverse().map((el) => {
+                  const active = msel === el.id
+                  return (
+                    <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => setMsel(el.id)}>
+                      <span className="layer-name">{layerName(el)}</span>
+                      <span className="layer-btns">
+                        <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveMasterLayerFor(el.id, 1) }}>↑</button>
+                        <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveMasterLayerFor(el.id, -1) }}>↓</button>
+                      </span>
+                    </div>
+                  )
+                })}
+              </>
+            ) : (
+              <>
+                <h3>レイヤー（{layerPage + 1}ページ目）</h3>
+                {project.pages[layerPage].elements.length === 0 && <p className="muted">要素なし</p>}
+                {[...project.pages[layerPage].elements].reverse().map((el) => {
+                  const active = sel?.page === layerPage && sel?.id === el.id
+                  return (
+                    <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => { setPageIdx(layerPage); setSel({ page: layerPage, id: el.id }) }}>
+                      <span className="layer-name">{layerName(el)}</span>
+                      <span className="layer-btns">
+                        <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, 1) }}>↑</button>
+                        <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, -1) }}>↓</button>
+                      </span>
+                    </div>
+                  )
+                })}
+              </>
+            )}
           </div>
         </aside>
       </div>
 
+      {!editingMaster && (
       <footer className="page-strip">
         {warnings.length > 0 && <div className="warnings">{warnings.map((w) => <span key={w}>{w}</span>)}</div>}
         <div className="thumbs">
           {project.pages.map((pg, i) => (
-            <div key={pg.id} className={i === pageIdx ? 'thumb active' : 'thumb'} onClick={() => { setPageIdx(i); setSel(null) }}>
-              <Thumb page={pg} settings={s} />
+            <div key={pg.id} className={i === pageIdx ? 'thumb active' : 'thumb'} onClick={() => { setPageIdx(i); setSel(null); setMaskEditId(null) }}>
+              <Thumb elements={resolvePageElements(pg, masters, i)} settings={s} />
               <span className="thumb-num">{i + 1}</span>
               {i === pageIdx && (
                 <span className="thumb-actions">
@@ -642,8 +1242,78 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           <button className="add-page" onClick={addPages} title="ページを追加"><Icon d={I.plus} /></button>
         </div>
       </footer>
+      )}
 
       {showCover && <CoverPreview project={project} spine={spine} onClose={() => setShowCover(false)} />}
+    </div>
+  )
+}
+
+// ================= Shared element visuals =================
+/** Image with optional mask clip and inner offset/scale. Same math as the web viewer. */
+function ImgVisual({ el, pxPerMm }: { el: El; pxPerMm: number }) {
+  if (!el.src) return null
+  const clip = el.mask ? maskClipPath(el.mask, el.w, el.h) : undefined
+  return (
+    <div style={{ width: '100%', height: '100%', overflow: 'hidden', clipPath: clip }}>
+      <img
+        src={el.src}
+        alt=""
+        draggable={false}
+        style={{ transform: `translate(${mmToPx(el.imgX ?? 0, pxPerMm)}px, ${mmToPx(el.imgY ?? 0, pxPerMm)}px) scale(${el.imgScale ?? 1})` }}
+      />
+    </div>
+  )
+}
+
+/** Warped text rendered as SVG textPath — identical path math in the editor and the web viewer. */
+function WarpTextSvg({ el }: { el: El }) {
+  if (!el.warp) return null
+  const d = warpPath(el.warp.kind, el.warp.strength, el.w, el.h)
+  const pid = `wp-${el.id}`
+  return (
+    <svg viewBox={`0 0 ${el.w} ${el.h}`} width="100%" height="100%" style={{ display: 'block', overflow: 'visible' }}>
+      <defs>
+        <path id={pid} d={d} fill="none" />
+      </defs>
+      <text
+        fontSize={ptToMm(el.fontSizePt ?? 14)}
+        fontWeight={el.bold ? 700 : 400}
+        fill={el.color ?? '#222222'}
+        style={{ fontFamily: 'inherit' }}
+      >
+        <textPath href={`#${pid}`} startOffset="50%" textAnchor="middle">
+          {el.text ?? ''}
+        </textPath>
+      </text>
+    </svg>
+  )
+}
+
+/** Static mini rendering of one element, used by thumbnails and the cover preview. */
+function MiniEl({ el, scale, pagenumText }: { el: El; scale: number; pagenumText?: string }) {
+  const style: React.CSSProperties = {
+    position: 'absolute',
+    left: el.x * scale,
+    top: el.y * scale,
+    width: Math.max(2, el.w * scale),
+    height: el.type === 'line' ? 1 : Math.max(2, el.h * scale),
+    transform: `rotate(${el.rotation}deg)`,
+    overflow: 'hidden',
+  }
+  return (
+    <div style={style}>
+      {el.type === 'image' && <ImgVisual el={el} pxPerMm={scale} />}
+      {el.type === 'rect' && <div style={{ width: '100%', height: '100%', background: el.fill ?? '#ccc' }} />}
+      {el.type === 'ellipse' && <div style={{ width: '100%', height: '100%', background: el.fill ?? '#ccc', borderRadius: '50%' }} />}
+      {el.type === 'line' && <div style={{ width: '100%', height: '100%', background: el.stroke ?? '#222' }} />}
+      {el.type === 'text' && el.warp
+        ? <WarpTextSvg el={el} />
+        : (el.type === 'text' || el.type === 'pagenum') && (
+          <span style={{ fontSize: Math.max(3, ptToMm(el.fontSizePt ?? 14) * scale), fontWeight: el.bold ? 700 : 400, color: el.color, lineHeight: 1.2, display: 'block', whiteSpace: 'pre-wrap' }}>
+            {el.type === 'pagenum' ? (pagenumText ?? el.text ?? '') : el.text}
+          </span>
+        )}
     </div>
   )
 }
@@ -660,7 +1330,7 @@ interface DragState {
   targets: SnapTargets | null
 }
 
-function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMargin, snapOn, gridOn, gridSnap, editingText, onSelect, onBeginChange, onUpdate, onEditText, onPaletteDrop, onDropFiles }: {
+function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMargin, snapOn, gridOn, gridSnap, editingText, extraElements = [], pagenumText = '', maskEditId = null, extraSnapV, extraSnapH, onSelect, onBeginChange, onUpdate, onEditText, onPaletteDrop, onDropFiles, onMaskEdit, onAltDrag, onPagePress }: {
   page: Page
   pageIdx: number
   settings: Settings
@@ -672,12 +1342,24 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
   gridOn: boolean
   gridSnap: boolean
   editingText: string | null
+  /** Locked elements from the applied master page, rendered under the page's own elements. */
+  extraElements?: El[]
+  /** Text shown for page-number elements on this canvas (e.g. "3", or "#" on a master). */
+  pagenumText?: string
+  maskEditId?: string | null
+  /** Page-local snap targets (mm) from the user's ruler guides. */
+  extraSnapV?: number[]
+  extraSnapH?: number[]
   onSelect: (id: string | null) => void
   onBeginChange: () => void
   onUpdate: (id: string, patch: Partial<El>) => void
   onEditText: (id: string | null) => void
   onPaletteDrop: (type: ElType, page: number, xMm: number, yMm: number) => void
-  onDropFiles: (page: number, f: File, xMm: number, yMm: number) => void
+  onDropFiles: (page: number, files: File[], xMm: number, yMm: number) => void
+  onMaskEdit: (id: string | null) => void
+  /** Alt+drag: duplicate the element and return the copy's id so the drag continues on the copy. */
+  onAltDrag?: (el: El) => string | null
+  onPagePress?: (xMm: number, yMm: number) => void
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const drag = useRef<DragState | null>(null)
@@ -687,23 +1369,34 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
   const H = mmToPx(settings.heightMm, pxPerMm)
 
   const startDrag = (e: React.PointerEvent, el: El, mode: DragState['mode']) => {
+    if (el.locked) return
     e.stopPropagation()
-    onSelect(el.id)
     onBeginChange()
+    let dragId = el.id
+    if (mode === 'move' && e.altKey && onAltDrag) {
+      const nid = onAltDrag(el)
+      if (nid) dragId = nid
+    }
+    if (dragId === el.id) onSelect(el.id)
     const rect = ref.current!.getBoundingClientRect()
+    const targets = snapTargets(settings.widthMm, settings.heightMm, settings.marginMm, [...extraElements, ...page.elements].filter((o) => o.id !== el.id))
+    if (extraSnapV) targets.v.push(...extraSnapV)
+    if (extraSnapH) targets.h.push(...extraSnapH)
     drag.current = {
-      id: el.id, mode, startX: e.clientX, startY: e.clientY, orig: clone(el),
+      id: dragId, mode, startX: e.clientX, startY: e.clientY, orig: clone(el),
       centerX: rect.left + mmToPx(el.x + el.w / 2, pxPerMm),
       centerY: rect.top + mmToPx(el.y + el.h / 2, pxPerMm),
-      targets: mode === 'move'
-        ? snapTargets(settings.widthMm, settings.heightMm, settings.marginMm, page.elements.filter((o) => o.id !== el.id))
-        : null,
+      targets: mode === 'move' ? targets : null,
     }
     const move = (ev: PointerEvent) => {
       const d = drag.current
       if (!d) return
       const dxMm = (ev.clientX - d.startX) / pxPerMm
       const dyMm = (ev.clientY - d.startY) / pxPerMm
+      if (d.mode === 'move' && maskEditId === d.id) {
+        onUpdate(d.id, { imgX: round2((d.orig.imgX ?? 0) + dxMm), imgY: round2((d.orig.imgY ?? 0) + dyMm) })
+        return
+      }
       if (d.mode === 'move') {
         let nx = d.orig.x + dxMm
         let ny = d.orig.y + dyMm
@@ -726,13 +1419,15 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
         const rad = (d.orig.rotation * Math.PI) / 180
         const lx = dxMm * Math.cos(rad) + dyMm * Math.sin(rad)
         const ly = -dxMm * Math.sin(rad) + dyMm * Math.cos(rad)
-        onUpdate(d.id, {
-          w: Math.max(1, round2(d.orig.w + lx)),
-          h: d.orig.type === 'line' ? 0 : Math.max(1, round2(d.orig.h + ly)),
-        })
+        const nw = Math.max(1, round2(d.orig.w + lx))
+        let nh = d.orig.type === 'line' ? 0 : Math.max(1, round2(d.orig.h + ly))
+        if (ev.shiftKey && d.orig.w > 0 && d.orig.h > 0 && d.orig.type !== 'line') {
+          nh = Math.max(1, round2(nw * (d.orig.h / d.orig.w))) // Shift: keep aspect ratio
+        }
+        onUpdate(d.id, { w: nw, h: nh })
       } else {
         const ang = (Math.atan2(ev.clientY - d.centerY, ev.clientX - d.centerX) * 180) / Math.PI + 90
-        onUpdate(d.id, { rotation: Math.round(ang) })
+        onUpdate(d.id, { rotation: ev.shiftKey ? snapAngle15(ang) : Math.round(ang) }) // Shift: 15° steps
       }
     }
     const up = () => {
@@ -761,7 +1456,16 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
         ref={ref}
         className={dropActive ? 'page drop-active' : 'page'}
         style={{ width: W, height: H, left: bleed, top: bleed }}
-        onPointerDown={(e) => { if (e.target === e.currentTarget) onSelect(null) }}
+        onPointerDown={(e) => {
+          if (e.target === e.currentTarget) {
+            if (onPagePress) {
+              const rect = ref.current!.getBoundingClientRect()
+              onPagePress((e.clientX - rect.left) / pxPerMm, (e.clientY - rect.top) / pxPerMm)
+            } else {
+              onSelect(null)
+            }
+          }
+        }}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes(PALETTE_DND_TYPE) || e.dataTransfer.types.includes('Files')) {
             e.preventDefault()
@@ -776,8 +1480,8 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
           const pos = dropPosMm(e)
           const type = e.dataTransfer.getData(PALETTE_DND_TYPE)
           if (type) { onPaletteDrop(type as ElType, pageIdx, pos.x, pos.y); return }
-          const f = e.dataTransfer.files?.[0]
-          if (f && f.type.startsWith('image/')) onDropFiles(pageIdx, f, pos.x, pos.y)
+          const files = [...(e.dataTransfer.files ?? [])].filter((f) => f.type.startsWith('image/'))
+          if (files.length > 0) onDropFiles(pageIdx, files, pos.x, pos.y)
         }}
       >
         {gridOn && (
@@ -787,8 +1491,34 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
           }} />
         )}
         {showMargin && settings.marginMm > 0 && <div className="margin-box" style={{ inset: margin }} />}
+        {extraElements.map((el) => {
+          const style: React.CSSProperties = {
+            left: mmToPx(el.x, pxPerMm),
+            top: mmToPx(el.y, pxPerMm),
+            width: mmToPx(el.w, pxPerMm),
+            height: el.type === 'line' ? Math.max(2, pxPerMm * 0.6) : mmToPx(el.h, pxPerMm),
+            transform: `rotate(${el.rotation}deg)`,
+            pointerEvents: 'none',
+          }
+          return (
+            <div key={`m-${el.id}`} className="el locked-el" style={style}>
+              {el.type === 'image' && <ImgVisual el={el} pxPerMm={pxPerMm} />}
+              {el.type === 'rect' && <div className="shape" style={{ background: el.fill ?? '#ccc' }} />}
+              {el.type === 'ellipse' && <div className="shape ellipse" style={{ background: el.fill ?? '#ccc' }} />}
+              {el.type === 'line' && <div className="line-body" style={{ background: el.stroke ?? '#222' }} />}
+              {el.type === 'text' && el.warp
+                ? <WarpTextSvg el={el} />
+                : (el.type === 'text' || el.type === 'pagenum') && (
+                  <div className="text-body" style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}>
+                    {el.text}
+                  </div>
+                )}
+            </div>
+          )
+        })}
         {page.elements.map((el) => {
           const isSel = sel?.page === pageIdx && sel?.id === el.id
+          const isMaskEdit = maskEditId === el.id
           const style: React.CSSProperties = {
             left: mmToPx(el.x, pxPerMm),
             top: mmToPx(el.y, pxPerMm),
@@ -799,33 +1529,39 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
           return (
             <div
               key={el.id}
-              className={isSel ? 'el selected' : 'el'}
+              className={isSel ? (isMaskEdit ? 'el selected mask-editing' : 'el selected') : 'el'}
               style={style}
               onPointerDown={(e) => startDrag(e, el, 'move')}
-              onDoubleClick={(e) => { e.stopPropagation(); if (el.type === 'text') onEditText(el.id) }}
+              onDoubleClick={(e) => {
+                e.stopPropagation()
+                if (el.type === 'text') onEditText(el.id)
+                else if (el.type === 'image' && el.mask) onMaskEdit(isMaskEdit ? null : el.id)
+              }}
             >
-              {el.type === 'image' && el.src && <img src={el.src} alt="" draggable={false} />}
+              {el.type === 'image' && <ImgVisual el={el} pxPerMm={pxPerMm} />}
               {el.type === 'rect' && <div className="shape" style={{ background: el.fill ?? '#ccc' }} />}
               {el.type === 'ellipse' && <div className="shape ellipse" style={{ background: el.fill ?? '#ccc' }} />}
               {el.type === 'line' && <div className="line-body" style={{ background: el.stroke ?? '#222' }} />}
-              {el.type === 'text' && (
-                editingText === el.id ? (
-                  <textarea
-                    className="text-edit"
-                    autoFocus
-                    value={el.text ?? ''}
-                    style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}
-                    onChange={(e) => onUpdate(el.id, { text: e.target.value })}
-                    onBlur={() => onEditText(null)}
-                    onPointerDown={(e) => e.stopPropagation()}
-                  />
-                ) : (
-                  <div className="text-body" style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}>
-                    {el.text}
-                  </div>
-                )
-              )}
-              {isSel && (
+              {el.type === 'text' && el.warp && editingText !== el.id
+                ? <WarpTextSvg el={el} />
+                : (el.type === 'text' || el.type === 'pagenum') && (
+                  editingText === el.id ? (
+                    <textarea
+                      className="text-edit"
+                      autoFocus
+                      value={el.text ?? ''}
+                      style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}
+                      onChange={(e) => onUpdate(el.id, { text: e.target.value })}
+                      onBlur={() => onEditText(null)}
+                      onPointerDown={(e) => e.stopPropagation()}
+                    />
+                  ) : (
+                    <div className="text-body" style={{ fontSize: mmToPx(ptToMm(el.fontSizePt ?? 14), pxPerMm), fontWeight: el.bold ? 700 : 400, color: el.color }}>
+                      {el.type === 'pagenum' ? pagenumText : el.text}
+                    </div>
+                  )
+                )}
+              {isSel && !isMaskEdit && (
                 <>
                   <span className="handle rot" onPointerDown={(e) => startDrag(e, el, 'rotate')} />
                   <span className="handle se" onPointerDown={(e) => startDrag(e, el, 'resize')} />
@@ -846,7 +1582,7 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
 }
 
 // ================= Element panel =================
-function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign }: {
+function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign, maskEditing = false, onToggleMaskEdit }: {
   el: El
   onChange: (patch: Partial<El>) => void
   onLive: (patch: Partial<El>) => void
@@ -854,25 +1590,34 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
   onDuplicate: () => void
   onDelete: () => void
   onAlign: (k: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') => void
+  maskEditing?: boolean
+  onToggleMaskEdit?: () => void
 }) {
   const num = (label: string, key: 'x' | 'y' | 'w' | 'h' | 'rotation', step = 0.5) => (
     <label className="field small"><span>{label}</span>
       <input type="number" step={step} value={el[key]} onChange={(e) => onLive({ [key]: Number(e.target.value) || 0 })} onBlur={(e) => onChange({ [key]: Number(e.target.value) || 0 })} />
     </label>
   )
+  const imgNum = (label: string, key: 'imgX' | 'imgY', step = 1) => (
+    <label className="field small"><span>{label}</span>
+      <input type="number" step={step} value={el[key] ?? 0} onChange={(e) => onLive({ [key]: Number(e.target.value) || 0 })} onBlur={(e) => onChange({ [key]: Number(e.target.value) || 0 })} />
+    </label>
+  )
   return (
     <div className="el-panel">
-      <h3>{el.type === 'image' ? '画像' : el.type === 'text' ? 'テキスト' : el.type === 'rect' ? '矩形' : el.type === 'ellipse' ? '円' : '線'}</h3>
+      <h3>{el.type === 'image' ? '画像' : el.type === 'text' ? 'テキスト' : el.type === 'pagenum' ? 'ページ番号' : el.type === 'rect' ? '矩形' : el.type === 'ellipse' ? '円' : '線'}</h3>
       <div className="grid2">
         {num('X mm', 'x')}{num('Y mm', 'y')}
         {num('幅 mm', 'w')}{el.type !== 'line' && num('高さ mm', 'h')}
         {num('回転 °', 'rotation', 1)}
       </div>
-      {el.type === 'text' && (
+      {(el.type === 'text' || el.type === 'pagenum') && (
         <>
-          <label className="field"><span>内容</span>
-            <textarea rows={3} value={el.text ?? ''} onChange={(e) => onLive({ text: e.target.value })} onBlur={(e) => onChange({ text: e.target.value })} />
-          </label>
+          {el.type === 'text' && (
+            <label className="field"><span>内容</span>
+              <textarea rows={3} value={el.text ?? ''} onChange={(e) => onLive({ text: e.target.value })} onBlur={(e) => onChange({ text: e.target.value })} />
+            </label>
+          )}
           <div className="grid2">
             <label className="field small"><span>サイズ pt</span>
               <input type="number" min={5} max={120} value={el.fontSizePt ?? 14} onChange={(e) => onChange({ fontSizePt: Number(e.target.value) || 14 })} />
@@ -884,6 +1629,80 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
           <label className="field"><span>文字色</span>
             <input type="color" value={el.color ?? '#222222'} onChange={(e) => onChange({ color: e.target.value })} />
           </label>
+        </>
+      )}
+      {el.type === 'text' && (
+        <>
+          <label className="field"><span>文字変形</span>
+            <select
+              value={el.warp?.kind ?? ''}
+              onChange={(e) => {
+                const kind = e.target.value
+                onChange({ warp: kind ? { kind: kind as NonNullable<El['warp']>['kind'], strength: el.warp?.strength ?? 50 } : undefined })
+              }}
+            >
+              <option value="">なし</option>
+              <option value="arch-up">アーチ（上）</option>
+              <option value="arch-down">アーチ（下）</option>
+              <option value="wave">波</option>
+              <option value="circle">円周</option>
+            </select>
+          </label>
+          {el.warp && (
+            <label className="field"><span>強さ {el.warp.strength}</span>
+              <input
+                type="range" min={0} max={100} step={1} value={el.warp.strength}
+                onChange={(e) => onLive({ warp: { ...el.warp!, strength: Number(e.target.value) } })}
+                onMouseUp={(e) => onChange({ warp: { ...el.warp!, strength: Number((e.target as HTMLInputElement).value) } })}
+                onBlur={(e) => onChange({ warp: { ...el.warp!, strength: Number(e.target.value) } })}
+              />
+            </label>
+          )}
+        </>
+      )}
+      {el.type === 'image' && (
+        <>
+          <label className="field"><span>マスク（切り抜き）</span>
+            <select
+              value={el.mask?.shape ?? ''}
+              onChange={(e) => {
+                const shape = e.target.value
+                onChange({ mask: shape ? { shape: shape as NonNullable<El['mask']>['shape'], radiusMm: el.mask?.radiusMm ?? 5 } : undefined })
+              }}
+            >
+              <option value="">なし</option>
+              <option value="circle">円</option>
+              <option value="ellipse">楕円</option>
+              <option value="rounded">角丸</option>
+              <option value="star">星</option>
+            </select>
+          </label>
+          {el.mask?.shape === 'rounded' && (
+            <label className="field"><span>角丸の半径 mm</span>
+              <input type="number" min={0} max={Math.floor(Math.min(el.w, el.h) / 2)} step={0.5} value={el.mask.radiusMm ?? 5}
+                onChange={(e) => onLive({ mask: { ...el.mask!, radiusMm: Number(e.target.value) || 0 } })}
+                onBlur={(e) => onChange({ mask: { ...el.mask!, radiusMm: Number(e.target.value) || 0 } })} />
+            </label>
+          )}
+          <div className="grid2">
+            {imgNum('写真の位置 X mm', 'imgX')}
+            {imgNum('写真の位置 Y mm', 'imgY')}
+          </div>
+          <label className="field"><span>写真の拡大 {Math.round((el.imgScale ?? 1) * 100)}%</span>
+            <input
+              type="range" min={1} max={3} step={0.05} value={el.imgScale ?? 1}
+              onChange={(e) => onLive({ imgScale: Number(e.target.value) })}
+              onMouseUp={(e) => onChange({ imgScale: Number((e.target as HTMLInputElement).value) })}
+              onBlur={(e) => onChange({ imgScale: Number(e.target.value) })}
+            />
+          </label>
+          {el.mask && (
+            <div className="btn-row">
+              <button className={maskEditing ? 'toggle on' : ''} onClick={onToggleMaskEdit}>
+                {maskEditing ? 'マスク内調整を終了' : 'マスク内をドラッグ調整'}
+              </button>
+            </div>
+          )}
         </>
       )}
       {(el.type === 'rect' || el.type === 'ellipse') && (
@@ -921,23 +1740,12 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
 }
 
 // ================= Thumbnail =================
-function Thumb({ page, settings }: { page: Page; settings: Settings }) {
+function Thumb({ elements, settings }: { elements: El[]; settings: Settings }) {
   const scale = 54 / settings.widthMm
   return (
     <div className="thumb-page" style={{ width: 54, height: settings.heightMm * scale }}>
-      {page.elements.map((el) => (
-        <div key={el.id} style={{
-          position: 'absolute',
-          left: el.x * scale, top: el.y * scale,
-          width: Math.max(2, el.w * scale), height: el.type === 'line' ? 1 : Math.max(2, el.h * scale),
-          transform: `rotate(${el.rotation}deg)`,
-          background: el.type === 'image' ? '#bbb' : el.type === 'text' ? 'transparent' : el.type === 'line' ? (el.stroke ?? '#222') : (el.fill ?? '#ccc'),
-          borderRadius: el.type === 'ellipse' ? '50%' : 0,
-          overflow: 'hidden',
-        }}>
-          {el.type === 'image' && el.src && <img src={el.src} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} />}
-          {el.type === 'text' && <span style={{ fontSize: 3, color: el.color, lineHeight: 1.2, display: 'block' }}>{el.text}</span>}
-        </div>
+      {elements.map((el) => (
+        <MiniEl key={el.id} el={el} scale={scale} />
       ))}
     </div>
   )
@@ -946,21 +1754,30 @@ function Thumb({ page, settings }: { page: Page; settings: Settings }) {
 // ================= Cover preview =================
 function CoverPreview({ project, spine, onClose }: { project: Project; spine: number; onClose: () => void }) {
   const s = project.settings
+  const masters = project.masters ?? []
   const totalW = s.widthMm * 2 + spine
   const scale = Math.min(640 / totalW, 380 / s.heightMm)
-  const blocks = s.bindingSide === 'left'
-    ? [{ label: '裏表紙', w: s.widthMm }, { label: '背表紙', w: spine }, { label: '表紙', w: s.widthMm }]
-    : [{ label: '表紙', w: s.widthMm }, { label: '背表紙', w: spine }, { label: '裏表紙', w: s.widthMm }]
+  const last = project.pages.length - 1
+  const coverEls = resolvePageElements(project.pages[0], masters, 0)
+  const backEls = resolvePageElements(project.pages[last], masters, last)
+  type Block = { label: string; w: number; els: El[] | null }
+  const blocks: Block[] = s.bindingSide === 'left'
+    ? [{ label: '裏表紙', w: s.widthMm, els: backEls }, { label: '背表紙', w: spine, els: null }, { label: '表紙', w: s.widthMm, els: coverEls }]
+    : [{ label: '表紙', w: s.widthMm, els: coverEls }, { label: '背表紙', w: spine, els: null }, { label: '裏表紙', w: s.widthMm, els: backEls }]
   const shown = s.binding === 'perfect' ? blocks : blocks.filter((b) => b.label !== '背表紙')
   return (
     <div className="overlay" onClick={onClose}>
       <div className="cover-box" onClick={(e) => e.stopPropagation()}>
         <div className="cover-row" style={{ height: s.heightMm * scale }}>
           {shown.map((b) => (
-            <div key={b.label} className={b.label === '背表紙' ? 'cover-block spine' : 'cover-block'} style={{ width: Math.max(b.w * scale, b.label === '背表紙' ? 14 : 0) }}>
+            <div
+              key={b.label}
+              className={b.label === '背表紙' ? 'cover-block spine' : 'cover-block design'}
+              style={{ width: Math.max(b.w * scale, b.label === '背表紙' ? 14 : 0), height: s.heightMm * scale }}
+            >
               {b.label === '背表紙'
                 ? <span className="spine-text">{project.name}</span>
-                : <span className="cover-label">{b.label === '表紙' ? `${project.name}` : b.label}</span>}
+                : b.els?.map((el) => <MiniEl key={el.id} el={el} scale={scale} />)}
             </div>
           ))}
         </div>

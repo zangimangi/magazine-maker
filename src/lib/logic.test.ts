@@ -17,8 +17,22 @@ import {
   snapGridValue,
   rulerStepMm,
   rulerTicks,
+  viewerSpreads,
+  normalizeProject,
+  masterById,
+  resolvePageElements,
+  webImageSize,
+  exportFileName,
+  escapeHtml,
+  buildViewerHtml,
+  WEB_IMAGE_MAX_EDGE,
+  warpPath,
+  maskClipPath,
+  nudgeStep,
+  snapAngle15,
+  guideLocalTargets,
 } from './logic'
-import type { El } from '../types'
+import type { El, MasterPage, Page, Project } from '../types'
 
 describe('page count rules', () => {
   it('saddle: multiples of 4 within 8..64 are valid', () => {
@@ -171,10 +185,235 @@ describe('ruler', () => {
 })
 
 describe('spread indices', () => {
-  it('pairs pages from the current page', () => {
-    expect(spreadIndices(0, 16)).toEqual([0, 1])
-    expect(spreadIndices(3, 16)).toEqual([2, 3])
-    expect(spreadIndices(15, 16)).toEqual([14, 15])
-    expect(spreadIndices(14, 15)).toEqual([14])
+  it('cover (page 1) stands alone', () => {
+    expect(spreadIndices(0, 16)).toEqual([0])
+    expect(spreadIndices(0, 1)).toEqual([0])
+  })
+  it('spreads pair (2,3), (4,5), ... in 1-based pages', () => {
+    expect(spreadIndices(1, 16)).toEqual([1, 2])
+    expect(spreadIndices(2, 16)).toEqual([1, 2])
+    expect(spreadIndices(3, 16)).toEqual([3, 4])
+    expect(spreadIndices(4, 16)).toEqual([3, 4])
+    expect(spreadIndices(14, 16)).toEqual([13, 14])
+  })
+  it('last page stands alone when the count leaves it unpaired', () => {
+    expect(spreadIndices(15, 16)).toEqual([15])
+    expect(spreadIndices(14, 15)).toEqual([13, 14])
+  })
+  it('clamps out-of-range current pages', () => {
+    expect(spreadIndices(99, 16)).toEqual([15])
+    expect(spreadIndices(0, 0)).toEqual([])
+  })
+})
+
+describe('viewer spreads', () => {
+  it('cover alone, then pairs', () => {
+    expect(viewerSpreads(1)).toEqual([[0]])
+    expect(viewerSpreads(2)).toEqual([[0], [1]])
+    expect(viewerSpreads(5)).toEqual([[0], [1, 2], [3, 4]])
+    expect(viewerSpreads(6)).toEqual([[0], [1, 2], [3, 4], [5]])
+    expect(viewerSpreads(0)).toEqual([])
+  })
+})
+
+const master = (patch: Partial<MasterPage> = {}): MasterPage => ({
+  id: 'm1',
+  name: '親A',
+  elements: [
+    { id: 'me1', type: 'text', x: 10, y: 280, w: 60, h: 8, rotation: 0, text: 'ヘッダー', fontSizePt: 10 },
+    { id: 'me2', type: 'pagenum', x: 190, y: 280, w: 10, h: 8, rotation: 0, fontSizePt: 10 },
+  ],
+  ...patch,
+})
+
+describe('master pages', () => {
+  it('normalizeProject fills masters/masterId for pre-v0.3 projects', () => {
+    const old = {
+      id: 'p', name: '旧', settings: {} as Project['settings'],
+      pages: [{ id: 'pg1', elements: [] }],
+      createdAt: 1, updatedAt: 1,
+    } as unknown as Project
+    const n = normalizeProject(old)
+    expect(n.masters).toEqual([])
+    expect(n.pages[0].masterId).toBeNull()
+  })
+  it('masterById finds by id and tolerates missing data', () => {
+    expect(masterById([master()], 'm1')?.name).toBe('親A')
+    expect(masterById([master()], 'nope')).toBeNull()
+    expect(masterById(undefined, 'm1')).toBeNull()
+    expect(masterById([master()], null)).toBeNull()
+  })
+  it('resolvePageElements puts locked master elements under page elements', () => {
+    const page: Page = { id: 'pg', masterId: 'm1', elements: [el({ id: 'own', x: 5 })] }
+    const out = resolvePageElements(page, [master()], 0)
+    expect(out.map((e) => e.id)).toEqual(['me1', 'me2', 'own'])
+    expect(out[0].locked).toBe(true)
+    expect(out[1].locked).toBe(true)
+    expect(out[2].locked).toBeUndefined()
+  })
+  it('page number placeholder shows the 1-based page number', () => {
+    const page: Page = { id: 'pg', masterId: 'm1', elements: [] }
+    expect(resolvePageElements(page, [master()], 0)[1].text).toBe('1')
+    expect(resolvePageElements(page, [master()], 41)[1].text).toBe('42')
+  })
+  it('no master applied (or master deleted) returns only the page elements', () => {
+    const own = [el({ id: 'own' })]
+    expect(resolvePageElements({ id: 'pg', masterId: null, elements: own }, [master()], 3).map((e) => e.id)).toEqual(['own'])
+    expect(resolvePageElements({ id: 'pg', masterId: 'gone', elements: own }, [master()], 3).map((e) => e.id)).toEqual(['own'])
+    expect(resolvePageElements({ id: 'pg', elements: own }, undefined, 3).map((e) => e.id)).toEqual(['own'])
+  })
+  it('resolvePageElements does not mutate the master or the page', () => {
+    const m = master()
+    const page: Page = { id: 'pg', masterId: 'm1', elements: [] }
+    const out = resolvePageElements(page, [m], 7)
+    out[0].x = 999
+    expect(m.elements[0].x).toBe(10)
+    expect(m.elements[1].text).toBeUndefined()
+  })
+})
+
+describe('text warp paths', () => {
+  it('arch-up starts and ends at the same baseline and bends upward', () => {
+    const d = warpPath('arch-up', 50, 100, 40)
+    expect(d.startsWith('M 0 31.2')).toBe(true)
+    expect(d).toContain('Q 50 -4.8 100 31.2')
+  })
+  it('arch-down bends downward', () => {
+    const d = warpPath('arch-down', 50, 100, 40)
+    expect(d).toContain('Q 50 44.8 100 8.8')
+  })
+  it('strength 0 keeps arches flat', () => {
+    expect(warpPath('arch-up', 0, 100, 40)).toBe('M 0 31.2 Q 50 31.2 100 31.2')
+  })
+  it('wave uses two humps via Q + T', () => {
+    const d = warpPath('wave', 100, 100, 40)
+    expect(d).toBe('M 0 20 Q 25 -20 50 20 T 100 20')
+  })
+  it('circle radius shrinks as strength grows', () => {
+    const d0 = warpPath('circle', 0, 100, 80)
+    const d100 = warpPath('circle', 100, 100, 80)
+    expect(d0).toContain('A 40 40')
+    expect(d100).toContain('A 20 20')
+    expect(d0).toContain('M 50 0')
+  })
+  it('strength is clamped to 0..100', () => {
+    expect(warpPath('arch-up', 250, 100, 40)).toBe(warpPath('arch-up', 100, 100, 40))
+    expect(warpPath('arch-up', -5, 100, 40)).toBe(warpPath('arch-up', 0, 100, 40))
+  })
+})
+
+describe('photo mask clip paths', () => {
+  it('circle and ellipse', () => {
+    expect(maskClipPath({ shape: 'circle' }, 80, 60)).toBe('circle(50% at 50% 50%)')
+    expect(maskClipPath({ shape: 'ellipse' }, 80, 60)).toBe('ellipse(50% 50% at 50% 50%)')
+  })
+  it('rounded converts radius mm to box percentages', () => {
+    expect(maskClipPath({ shape: 'rounded', radiusMm: 10 }, 100, 50)).toBe('inset(0 round 10% / 20%)')
+    expect(maskClipPath({ shape: 'rounded' }, 100, 50)).toBe('inset(0 round 5% / 10%)')
+  })
+  it('rounded radius is clamped to half the short side', () => {
+    expect(maskClipPath({ shape: 'rounded', radiusMm: 999 }, 100, 50)).toBe('inset(0 round 25% / 50%)')
+  })
+  it('star is a 10-point polygon starting at the top', () => {
+    const p = maskClipPath({ shape: 'star' }, 100, 100)
+    expect(p.startsWith('polygon(50% 0%')).toBe(true)
+    expect(p.split(',').length).toBe(10)
+  })
+})
+
+describe('adobe-style operation helpers', () => {
+  it('nudge step is 0.5mm, 5mm with shift', () => {
+    expect(nudgeStep(false)).toBe(0.5)
+    expect(nudgeStep(true)).toBe(5)
+  })
+  it('snapAngle15 snaps to 15 degree steps', () => {
+    expect(snapAngle15(7)).toBe(0)
+    expect(snapAngle15(8)).toBe(15)
+    expect(snapAngle15(44)).toBe(45)
+    expect(snapAngle15(-20)).toBe(-15)
+  })
+  it('guideLocalTargets converts spread guides to page-local and clips to the page', () => {
+    expect(guideLocalTargets([10, 100, 230], 0, 210)).toEqual([10, 100])
+    expect(guideLocalTargets([10, 100, 230], 220, 210)).toEqual([10])
+    expect(guideLocalTargets([], 0, 210)).toEqual([])
+  })
+  it('normalizeProject fills guides for older saves', () => {
+    const old = { id: 'p', name: 'x', settings: {} as Project['settings'], pages: [], createdAt: 1, updatedAt: 1 } as unknown as Project
+    const n = normalizeProject(old)
+    expect(n.guidesV).toEqual([])
+    expect(n.guidesH).toEqual([])
+  })
+})
+
+describe('web export', () => {
+  it('webImageSize caps the long edge at 1600px and keeps aspect', () => {
+    expect(WEB_IMAGE_MAX_EDGE).toBe(1600)
+    expect(webImageSize(3200, 1600)).toEqual({ w: 1600, h: 800 })
+    expect(webImageSize(1200, 2400)).toEqual({ w: 800, h: 1600 })
+    expect(webImageSize(800, 600)).toEqual({ w: 800, h: 600 })
+    expect(webImageSize(0, 100)).toEqual({ w: 0, h: 0 })
+  })
+  it('exportFileName derives a safe .html name from the project name', () => {
+    expect(exportFileName('山の写真集')).toBe('山の写真集.html')
+    expect(exportFileName('a/b:c d')).toBe('a_b_c_d.html')
+    expect(exportFileName('  ')).toBe('magazine.html')
+  })
+  it('escapeHtml escapes markup characters', () => {
+    expect(escapeHtml('<a href="x">&</a>')).toBe('&lt;a href=&quot;x&quot;&gt;&amp;&lt;/a&gt;')
+  })
+  it('buildViewerHtml renders cover alone then spreads, with escaped text', () => {
+    const html = buildViewerHtml({
+      title: 'テスト<本>',
+      widthMm: 210,
+      heightMm: 297,
+      bindingSide: 'left',
+      pages: [
+        [{ id: 'a', type: 'text', x: 10, y: 10, w: 80, h: 10, rotation: 0, text: '表紙<タイトル>', fontSizePt: 20 }],
+        [],
+        [{ id: 'b', type: 'rect', x: 0, y: 0, w: 50, h: 50, rotation: 0, fill: '#f00' }],
+      ],
+    })
+    expect(html).toContain('<title>テスト&lt;本&gt;</title>')
+    expect(html).toContain('表紙&lt;タイトル&gt;')
+    expect(html).not.toContain('表紙<タイトル>')
+    expect((html.match(/class="view"/g) ?? []).length).toBe(2) // [0] and [1,2]
+    expect((html.match(/class="page"/g) ?? []).length).toBe(3)
+    expect(html).toContain('3ページ')
+  })
+  it('buildViewerHtml reproduces warped text as SVG textPath', () => {
+    const html = buildViewerHtml({
+      title: '変形',
+      widthMm: 210,
+      heightMm: 210,
+      bindingSide: 'left',
+      pages: [[{ id: 'w1', type: 'text', x: 10, y: 10, w: 100, h: 30, rotation: 0, text: 'アーチ文字', fontSizePt: 24, warp: { kind: 'arch-up', strength: 60 } }]],
+    })
+    expect(html).toContain('<textPath')
+    expect(html).toContain('startOffset="50%"')
+    expect(html).toContain(warpPath('arch-up', 60, 100, 30))
+    expect(html).toContain('アーチ文字')
+  })
+  it('buildViewerHtml reproduces masked images with clip-path and inner transform', () => {
+    const html = buildViewerHtml({
+      title: 'マスク',
+      widthMm: 210,
+      heightMm: 210,
+      bindingSide: 'left',
+      pages: [[{ id: 'i1', type: 'image', x: 10, y: 10, w: 80, h: 80, rotation: 0, src: 'data:image/jpeg;base64,AAAA', mask: { shape: 'circle' }, imgX: 8, imgScale: 1.5 }]],
+    })
+    expect(html).toContain('clip-path:circle(50% at 50% 50%)')
+    expect(html).toContain('translate(10%,0%) scale(1.5)')
+  })
+  it('buildViewerHtml mirrors spread order and next key for right binding', () => {
+    const html = buildViewerHtml({
+      title: '右綴じ',
+      widthMm: 210,
+      heightMm: 210,
+      bindingSide: 'right',
+      pages: [[], [{ id: 'l', type: 'text', x: 0, y: 0, w: 10, h: 10, rotation: 0, text: 'ひだり' }], [{ id: 'r', type: 'text', x: 0, y: 0, w: 10, h: 10, rotation: 0, text: 'みぎ' }]],
+    })
+    // in the DOM the right page (index 2) comes before the left page (index 1)
+    expect(html.indexOf('みぎ')).toBeLessThan(html.indexOf('ひだり'))
+    expect(html).toContain("var nextKey = 'ArrowLeft'")
   })
 })

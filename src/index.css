@@ -133,6 +133,31 @@ h3 { font-size: 13px; font-weight: 600; margin: 0 0 12px; }
 .cover-label { font-size: 13px; color: #555; padding: 0 8px; text-align: center; }
 .spine-text { writing-mode: vertical-rl; font-size: 12px; color: #333; max-height: 100%; overflow: hidden; }
 .cover-box .primary { margin-top: 12px; }
+.cover-block.design { position: relative; display: block; background: #fff; }
+
+/* ---------- masters / v0.3.0 ---------- */
+.master-banner { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: #1d4ed8; background: #eef2fd; border: 1px solid #c7d6fb; border-radius: 6px; padding: 3px 6px 3px 10px; }
+.master-panel { margin-top: 18px; border-top: 1px solid #eee; padding-top: 14px; }
+.master-panel .field { margin-top: 12px; }
+.add-master { width: 100%; padding: 7px 4px; font-size: 12.5px; border-style: dashed; color: #555; margin-top: 6px; }
+.layer-btns.wide button { width: auto; height: 22px; padding: 0 7px; font-size: 11px; }
+.el.locked-el { cursor: default; }
+.el.mask-editing { outline: 1.5px dashed #2563eb; outline-offset: 0; cursor: grab; }
+.field input[type='range'] { width: 100%; padding: 0; border: none; background: none; accent-color: #2563eb; }
+
+/* ---------- ruler guides / adobe-style ops ---------- */
+.user-guide { position: absolute; z-index: 7; }
+.user-guide.v { top: 0; bottom: 0; width: 9px; margin-left: -4.5px; cursor: ew-resize; }
+.user-guide.h { left: 0; right: 0; height: 9px; margin-top: -4.5px; cursor: ns-resize; }
+.user-guide.v::after { content: ''; position: absolute; left: 50%; top: 0; bottom: 0; border-left: 1px solid rgba(37, 99, 235, 0.5); }
+.user-guide.h::after { content: ''; position: absolute; top: 50%; left: 0; right: 0; border-top: 1px solid rgba(37, 99, 235, 0.5); }
+.user-guide.selected::after { border-left: 2px solid #2563eb; border-top: none; }
+.user-guide.h.selected::after { border-top: 2px solid #2563eb; border-left: none; }
+.user-guide.temp { pointer-events: none; opacity: 0.6; }
+.ruler { cursor: crosshair; }
+.canvas-wrap.panning { cursor: grabbing; }
+.canvas-wrap.panning * { cursor: grabbing !important; }
+.tools button.tool-on { background: #eef2fd; color: #2563eb; }
 
 /* ---------- small screens ---------- */
 @media (max-width: 760px) {
