@@ -50,6 +50,7 @@ import {
   trackingEm,
   trackingSegments,
   validatePageCount,
+  viewerSpreads,
   warpPath,
   webImageSize,
   type SnapTargets,
@@ -301,6 +302,8 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [showMargin, setShowMargin] = useState(true)
   const [showGutter, setShowGutter] = useState(true)
   const [showCover, setShowCover] = useState(false)
+  const [showOverview, setShowOverview] = useState(false)
+  const [overviewMode, setOverviewMode] = useState<'single' | 'spread'>('single')
   const [snapOn, setSnapOn] = useState(true)
   const [gridOn, setGridOn] = useState(false)
   const [gridSnap, setGridSnap] = useState(false)
@@ -1480,6 +1483,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
             <span className="zoom-label">{Math.round(zoom * 100)}%</span>
             <button className="icon-btn" title="拡大" onClick={() => setZoom((z) => Math.min(5, +(z + 0.1).toFixed(2)))}>＋</button>
           </div>
+          <button className="toggle" onClick={() => setShowOverview(true)}>全体プレビュー</button>
           <button className="toggle" onClick={() => setShowCover(true)}>表紙プレビュー</button>
           <button className="toggle" onClick={() => { void exportWeb() }} disabled={exporting}>{exporting ? '書き出し中…' : 'Web書き出し'}</button>
           <span className="version">{VERSION}</span>
@@ -1836,6 +1840,16 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
       )}
 
       {showCover && <CoverPreview project={project} spine={spine} onClose={() => setShowCover(false)} />}
+      {showOverview && (
+        <OverviewPreview
+          project={project}
+          mode={overviewMode}
+          onModeChange={setOverviewMode}
+          current={pageIdx}
+          onJump={(i) => { setPageIdx(i); setSel(null); setMaskEditId(null); setShowOverview(false) }}
+          onClose={() => setShowOverview(false)}
+        />
+      )}
     </div>
   )
 }
@@ -3037,13 +3051,62 @@ function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign
 }
 
 // ================= Thumbnail =================
-function Thumb({ elements, settings }: { elements: El[]; settings: Settings }) {
-  const scale = 54 / settings.widthMm
+function Thumb({ elements, settings, width = 54, pagenumText }: { elements: El[]; settings: Settings; width?: number; pagenumText?: string }) {
+  const scale = width / settings.widthMm
   return (
-    <div className="thumb-page" style={{ width: 54, height: settings.heightMm * scale }}>
+    <div className="thumb-page" style={{ width, height: settings.heightMm * scale }}>
       {elements.map((el) => (
-        <MiniEl key={el.id} el={el} scale={scale} />
+        <MiniEl key={el.id} el={el} scale={scale} pagenumText={pagenumText} />
       ))}
+    </div>
+  )
+}
+
+// ================= All-pages overview =================
+function OverviewPreview({ project, mode, onModeChange, current, onJump, onClose }: {
+  project: Project
+  mode: 'single' | 'spread'
+  onModeChange: (m: 'single' | 'spread') => void
+  current: number
+  onJump: (page: number) => void
+  onClose: () => void
+}) {
+  const s = project.settings
+  const masters = project.masters ?? []
+  const n = project.pages.length
+  const groups: number[][] = mode === 'single' ? project.pages.map((_, i) => [i]) : viewerSpreads(n)
+  const pageWidth = mode === 'single' ? 150 : 138
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="overview-box" onClick={(e) => e.stopPropagation()}>
+        <div className="overview-head">
+          <h3>全体プレビュー（{n}ページ）</h3>
+          <div className="head-group">
+            <button className={mode === 'single' ? 'toggle on' : 'toggle'} onClick={() => onModeChange('single')}>単ページ</button>
+            <button className={mode === 'spread' ? 'toggle on' : 'toggle'} onClick={() => onModeChange('spread')}>見開き</button>
+          </div>
+          <button className="toggle" onClick={onClose}>閉じる</button>
+        </div>
+        <div className={mode === 'single' ? 'overview-grid single' : 'overview-grid spread'}>
+          {groups.map((g) => (
+            <div key={g.join('-')} className="overview-item">
+              <div className="overview-pages">
+                {g.map((pi) => (
+                  <div
+                    key={pi}
+                    className={pi === current ? 'overview-page current' : 'overview-page'}
+                    title={`${pageLabel(pi, n)}へ移動`}
+                    onClick={() => onJump(pi)}
+                  >
+                    <Thumb elements={resolvePageElements(project.pages[pi], masters, pi, n)} settings={s} width={pageWidth} pagenumText={pageNumText(pi, n) ?? ''} />
+                    <span className="overview-label">{pageLabel(pi, n)}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
     </div>
   )
 }
