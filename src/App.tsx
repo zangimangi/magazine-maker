@@ -19,6 +19,8 @@ import {
   mmToPx,
   normalizeProject,
   nudgeStep,
+  pageLabel,
+  pageNumText,
   pageRule,
   paperById,
   ptToMm,
@@ -40,7 +42,7 @@ import {
 } from './lib/logic'
 import { deleteProject, listProjects, saveProject } from './lib/db'
 
-const VERSION = 'v0.3.1'
+const VERSION = 'v0.4.0'
 const PALETTE_DND_TYPE = 'application/x-mm-palette'
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36)
@@ -61,6 +63,9 @@ const I = {
   ellipse: 'M12 5c5 0 8 3.1 8 7s-3 7-8 7-8-3.1-8-7 3-7 8-7z',
   line: 'M4 20L20 4',
   pagenum: 'M9 4L7 20 M17 4l-2 16 M4 9h17 M3 15h17',
+  select: 'M6.5 3.5 L19.5 11.5 L12.2 13.2 L9.8 19.8 Z',
+  hand: 'M8.5 11.5v-5a1.6 1.6 0 0 1 3.2 0V5a1.6 1.6 0 0 1 3.2 0v1.5a1.6 1.6 0 0 1 3.2 0V13a7 7 0 0 1-7 7h-.6a7 7 0 0 1-5.6-3.4L3 13.6c-.6-1 .8-2.1 1.7-1.3l3.8 3.4z',
+  chevD: 'M5 9l7 7 7-7',
   undo: 'M8 5L3 10l5 5 M3 10h11a6 6 0 0 1 0 12h-3',
   redo: 'M16 5l5 5-5 5 M21 10H10a6 6 0 0 0 0 12h3',
   plus: 'M12 5v14M5 12h14',
@@ -264,7 +269,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const [gridSnap, setGridSnap] = useState(false)
   const [editingText, setEditingText] = useState<string | null>(null)
   const [maskEditId, setMaskEditId] = useState<string | null>(null)
-  const [tool, setTool] = useState<'select' | ElType>('select')
+  const [tool, setTool] = useState<'select' | 'hand' | ElType>('select')
   const [spaceDown, setSpaceDown] = useState(false)
   const [selectedGuide, setSelectedGuide] = useState<{ axis: 'v' | 'h'; index: number } | null>(null)
   const [dragGuide, setDragGuide] = useState<{ axis: 'v' | 'h'; mm: number } | null>(null)
@@ -449,6 +454,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
       if (!e.metaKey && !e.ctrlKey && !e.altKey) {
         const k = e.key.toLowerCase()
         if (k === 'v') setTool('select')
+        else if (k === 'h') setTool('hand')
         else if (k === 't') setTool('text')
         else if (k === 'm') setTool('rect')
         else if (k === 'l') setTool('ellipse')
@@ -727,7 +733,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
       const map = new Map<string, string>()
       for (const src of srcs) map.set(src, await compressImageForWeb(src))
       const pages = project.pages.map((pg, i) =>
-        resolvePageElements(pg, masters, i).map((e) =>
+        resolvePageElements(pg, masters, i, project.pages.length).map((e) =>
           e.type === 'image' && e.src ? { ...e, src: map.get(e.src) ?? e.src } : e,
         ),
       )
@@ -873,7 +879,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
 
   // ---- Space+drag pan (capture phase, ahead of element drags) ----
   const onWrapPointerDownCapture = (e: React.PointerEvent) => {
-    if (!spaceDown) return
+    if (!spaceDown && tool !== 'hand') return
     e.stopPropagation()
     e.preventDefault()
     const wrap = canvasWrapRef.current
@@ -896,6 +902,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
 
   /** Click on empty page area: place with the active tool, or just deselect with the select tool. */
   const onPagePress = (page: number, xMm: number, yMm: number) => {
+    if (tool === 'hand') return
     if (tool === 'select') {
       setSel(null)
       setMsel(null)
@@ -930,42 +937,75 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
   const layerPage = sel?.page ?? pageIdx
   const panelEl = editingMaster ? selectedMasterEl : selectedEl
 
+  /** §3.13 display name for a page: 表紙 / 裏表紙 / Nページ目 (body numbering). */
+  const pageName = (i: number) => {
+    const l = pageLabel(i, project.pages.length)
+    return l === '表紙' || l === '裏表紙' ? l : `${l}ページ目`
+  }
+
+  const panelChange = (patch: Partial<El>) => {
+    snapshot()
+    if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
+    else if (sel) updateEl(sel.page, sel.id, patch)
+  }
+  const panelLive = (patch: Partial<El>) => {
+    if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
+    else if (sel) updateEl(sel.page, sel.id, patch)
+  }
+
+  const [collapsedPanels, setCollapsedPanels] = useState<Record<string, boolean>>({})
+  const togglePanel = (id: string) => setCollapsedPanels((c) => ({ ...c, [id]: !c[id] }))
+
   return (
     <div className="editor">
-      <header className="ed-head">
+      <header className="control-bar">
         <button className="icon-btn" title="戻る" onClick={onClose}><Icon d={I.back} /></button>
         <input className="title-input" value={project.name} onChange={(e) => setProject({ ...project, name: e.target.value })} />
-        <div className="head-group">
-          <button className={spread ? 'toggle on' : 'toggle'} onClick={() => setSpread(true)}>見開き</button>
-          <button className={!spread ? 'toggle on' : 'toggle'} onClick={() => setSpread(false)}>単ページ</button>
+        <div className="control-context">
+          {panelEl ? (
+            <ControlProps el={panelEl} onChange={panelChange} onLive={panelLive} />
+          ) : (
+            <>
+              <div className="head-group">
+                <button className={spread ? 'toggle on' : 'toggle'} onClick={() => setSpread(true)}>見開き</button>
+                <button className={!spread ? 'toggle on' : 'toggle'} onClick={() => setSpread(false)}>単ページ</button>
+              </div>
+              <div className="head-group guides">
+                <label><input type="checkbox" checked={showBleed} onChange={(e) => setShowBleed(e.target.checked)} />塗り足し</label>
+                <label><input type="checkbox" checked={showMargin} onChange={(e) => setShowMargin(e.target.checked)} />マージン</label>
+                <label><input type="checkbox" checked={showGutter} onChange={(e) => setShowGutter(e.target.checked)} />ノド</label>
+              </div>
+              <div className="head-group guides">
+                <label><input type="checkbox" checked={snapOn} onChange={(e) => setSnapOn(e.target.checked)} />スマートガイド</label>
+                <label><input type="checkbox" checked={gridOn} onChange={(e) => setGridOn(e.target.checked)} />グリッド</label>
+                <label><input type="checkbox" checked={gridSnap} onChange={(e) => setGridSnap(e.target.checked)} />グリッド吸着</label>
+              </div>
+            </>
+          )}
         </div>
-        <div className="head-group">
-          <button className="icon-btn" onClick={() => setZoom((z) => Math.max(0.3, +(z - 0.1).toFixed(2)))}>−</button>
-          <button className="icon-btn" onClick={() => setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2)))}>＋</button>
+        <div className="control-global">
+          <div className="head-group">
+            <button className="icon-btn" title="縮小" onClick={() => setZoom((z) => Math.max(0.3, +(z - 0.1).toFixed(2)))}>−</button>
+            <span className="zoom-label">{Math.round(zoom * 100)}%</span>
+            <button className="icon-btn" title="拡大" onClick={() => setZoom((z) => Math.min(3, +(z + 0.1).toFixed(2)))}>＋</button>
+          </div>
+          <button className="toggle" onClick={() => setShowCover(true)}>表紙プレビュー</button>
+          <button className="toggle" onClick={() => { void exportWeb() }} disabled={exporting}>{exporting ? '書き出し中…' : 'Web書き出し'}</button>
+          <span className="version">{VERSION}</span>
         </div>
-        <div className="head-group guides">
-          <label><input type="checkbox" checked={showBleed} onChange={(e) => setShowBleed(e.target.checked)} />塗り足し</label>
-          <label><input type="checkbox" checked={showMargin} onChange={(e) => setShowMargin(e.target.checked)} />マージン</label>
-          <label><input type="checkbox" checked={showGutter} onChange={(e) => setShowGutter(e.target.checked)} />ノド</label>
-        </div>
-        <div className="head-group guides">
-          <label><input type="checkbox" checked={snapOn} onChange={(e) => setSnapOn(e.target.checked)} />スマートガイド</label>
-          <label><input type="checkbox" checked={gridOn} onChange={(e) => setGridOn(e.target.checked)} />グリッド</label>
-          <label><input type="checkbox" checked={gridSnap} onChange={(e) => setGridSnap(e.target.checked)} />グリッド吸着</label>
-        </div>
-        <button className="toggle" onClick={() => setShowCover(true)}>表紙プレビュー</button>
-        <button className="toggle" onClick={() => { void exportWeb() }} disabled={exporting}>{exporting ? '書き出し中…' : 'Web書き出し'}</button>
-        {editingMaster && (
-          <span className="master-banner">
-            親ページ編集中：{editingMaster.name}
-            <button className="toggle on" onClick={exitMaster}>完了</button>
-          </span>
-        )}
-        <span className="version">{VERSION}</span>
       </header>
+      {editingMaster && (
+        <div className="master-strip">
+          <span>親ページ編集中：{editingMaster.name}</span>
+          <button className="toggle on" onClick={exitMaster}>完了</button>
+        </div>
+      )}
 
       <div className="ed-body">
-        <nav className="tools">
+        <nav className="tool-bar">
+          <button title="選択 (V)" className={tool === 'select' ? 'tool-on' : ''} onClick={() => setTool('select')}><Icon d={I.select} /></button>
+          <button title="手のひら (H)" className={tool === 'hand' ? 'tool-on' : ''} onClick={() => setTool('hand')}><Icon d={I.hand} /></button>
+          <div className="tools-sep" />
           <button
             title="画像を追加（ページへドラッグ／ここへファイルをドロップ）"
             draggable
@@ -987,7 +1027,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
 
         <div
           ref={canvasWrapRef}
-          className={spaceDown ? 'canvas-wrap panning' : 'canvas-wrap'}
+          className={spaceDown ? 'canvas-wrap panning' : tool === 'hand' ? 'canvas-wrap hand' : 'canvas-wrap'}
           onPointerDownCapture={onWrapPointerDownCapture}
           onPointerDown={(e) => { if (e.target === e.currentTarget) { setSel(null); setMsel(null); setMaskEditId(null); setSelectedGuide(null) } }}
         >
@@ -1063,7 +1103,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                 />
               ) : (
                 displayPages.map((pi, k) => {
-                  const resolved = resolvePageElements(project.pages[pi], masters, pi)
+                  const resolved = resolvePageElements(project.pages[pi], masters, pi, project.pages.length)
                   const extra = resolved.slice(0, resolved.length - project.pages[pi].elements.length)
                   const originMm = k * (s.widthMm + gapMm)
                   return (
@@ -1081,7 +1121,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                       gridSnap={gridSnap}
                       editingText={editingText}
                       extraElements={extra}
-                      pagenumText={String(pi + 1)}
+                      pagenumText={pageNumText(pi, project.pages.length) ?? ''}
                       maskEditId={maskEditId}
                       extraSnapV={guideLocalTargets(project.guidesV ?? [], originMm, s.widthMm)}
                       extraSnapH={guideLocalTargets(project.guidesH ?? [], 0, s.heightMm)}
@@ -1103,46 +1143,41 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
           </div>
         </div>
 
-        <aside className="panel">
-          {panelEl ? (
-            <ElPanel
-              el={panelEl}
-              onChange={(patch) => {
-                snapshot()
-                if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
-                else if (sel) updateEl(sel.page, sel.id, patch)
-              }}
-              onLive={(patch) => {
-                if (editingMaster && msel) updateMasterEl(editingMaster.id, msel, patch)
-                else if (sel) updateEl(sel.page, sel.id, patch)
-              }}
-              onLayer={(dir) => {
-                if (editingMaster && msel) moveMasterLayerFor(msel, dir)
-                else moveLayer(dir)
-              }}
-              onDuplicate={duplicateSelected}
-              onDelete={deleteSelected}
-              onAlign={align}
-              maskEditing={!!panelEl && maskEditId === panelEl.id}
-              onToggleMaskEdit={() => setMaskEditId((cur) => (panelEl && cur === panelEl.id ? null : panelEl?.id ?? null))}
-            />
-          ) : editingMaster ? (
-            <div className="proj-panel">
-              <h3>親ページ</h3>
-              <label className="field"><span>名前</span>
-                <input value={editingMaster.name} onChange={(e) => renameMaster(editingMaster.id, e.target.value)} />
-              </label>
-              <dl>
-                <div><dt>適用ページ</dt><dd>{project.pages.filter((pg) => pg.masterId === editingMaster.id).length}ページ</dd></div>
-                <div><dt>要素</dt><dd>{editingMaster.elements.length}</dd></div>
-              </dl>
-              <p className="muted">親ページの要素は、適用した全ページに表示されます（適用先では編集できません）。</p>
-              <button className="primary" onClick={exitMaster}>編集を完了</button>
-            </div>
-          ) : (
-            <>
+        <aside className="dock">
+          <DockSection
+            title="プロパティ"
+            collapsed={!!collapsedPanels.props}
+            onToggle={() => togglePanel('props')}
+          >
+            {panelEl ? (
+              <ElPanel
+                el={panelEl}
+                onChange={panelChange}
+                onLive={panelLive}
+                onLayer={(dir) => {
+                  if (editingMaster && msel) moveMasterLayerFor(msel, dir)
+                  else moveLayer(dir)
+                }}
+                onDuplicate={duplicateSelected}
+                onDelete={deleteSelected}
+                onAlign={align}
+                maskEditing={!!panelEl && maskEditId === panelEl.id}
+                onToggleMaskEdit={() => setMaskEditId((cur) => (panelEl && cur === panelEl.id ? null : panelEl?.id ?? null))}
+              />
+            ) : editingMaster ? (
               <div className="proj-panel">
-                <h3>プロジェクト</h3>
+                <label className="field"><span>名前</span>
+                  <input value={editingMaster.name} onChange={(e) => renameMaster(editingMaster.id, e.target.value)} />
+                </label>
+                <dl>
+                  <div><dt>適用ページ</dt><dd>{project.pages.filter((pg) => pg.masterId === editingMaster.id).length}ページ</dd></div>
+                  <div><dt>要素</dt><dd>{editingMaster.elements.length}</dd></div>
+                </dl>
+                <p className="muted">親ページの要素は、適用した全ページに表示されます（適用先では編集できません）。</p>
+                <button className="primary" onClick={exitMaster}>編集を完了</button>
+              </div>
+            ) : (
+              <div className="proj-panel">
                 <dl>
                   <div><dt>サイズ</dt><dd>{s.widthMm}×{s.heightMm}mm</dd></div>
                   <div><dt>製本</dt><dd>{s.binding === 'saddle' ? '中綴じ' : '無線綴じ'} / {s.bindingSide === 'left' ? '左綴じ' : '右綴じ'}</dd></div>
@@ -1160,8 +1195,16 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                   <input type="number" min={0} max={50} value={s.marginMm} onChange={(e) => setProject({ ...project, settings: { ...s, marginMm: Math.max(0, Number(e.target.value) || 0) } })} />
                 </label>
               </div>
+            )}
+          </DockSection>
+
+          {!editingMaster && (
+            <DockSection
+              title="親ページ"
+              collapsed={!!collapsedPanels.masters}
+              onToggle={() => togglePanel('masters')}
+            >
               <div className="master-panel">
-                <h3>親ページ</h3>
                 {masters.length === 0 && <p className="muted">まだありません</p>}
                 {masters.map((m) => (
                   <div key={m.id} className="layer-row">
@@ -1174,7 +1217,7 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                   </div>
                 ))}
                 <button className="add-master" onClick={addMaster}>＋ 親ページを追加</button>
-                <label className="field"><span>{pageIdx + 1}ページ目に適用する親ページ</span>
+                <label className="field"><span>{pageName(pageIdx)}に適用する親ページ</span>
                   <select
                     value={project.pages[pageIdx].masterId ?? ''}
                     onChange={(e) => applyMasterToPage(pageIdx, e.target.value || null)}
@@ -1184,45 +1227,50 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
                   </select>
                 </label>
               </div>
-            </>
+            </DockSection>
           )}
-          <div className="layer-panel">
-            {editingMaster ? (
-              <>
-                <h3>レイヤー（親ページ：{editingMaster.name}）</h3>
-                {editingMaster.elements.length === 0 && <p className="muted">要素なし</p>}
-                {[...editingMaster.elements].reverse().map((el) => {
-                  const active = msel === el.id
-                  return (
-                    <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => setMsel(el.id)}>
-                      <span className="layer-name">{layerName(el)}</span>
-                      <span className="layer-btns">
-                        <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveMasterLayerFor(el.id, 1) }}>↑</button>
-                        <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveMasterLayerFor(el.id, -1) }}>↓</button>
-                      </span>
-                    </div>
-                  )
-                })}
-              </>
-            ) : (
-              <>
-                <h3>レイヤー（{layerPage + 1}ページ目）</h3>
-                {project.pages[layerPage].elements.length === 0 && <p className="muted">要素なし</p>}
-                {[...project.pages[layerPage].elements].reverse().map((el) => {
-                  const active = sel?.page === layerPage && sel?.id === el.id
-                  return (
-                    <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => { setPageIdx(layerPage); setSel({ page: layerPage, id: el.id }) }}>
-                      <span className="layer-name">{layerName(el)}</span>
-                      <span className="layer-btns">
-                        <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, 1) }}>↑</button>
-                        <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, -1) }}>↓</button>
-                      </span>
-                    </div>
-                  )
-                })}
-              </>
-            )}
-          </div>
+
+          <DockSection
+            title={editingMaster ? `レイヤー（親ページ：${editingMaster.name}）` : `レイヤー（${pageName(layerPage)}）`}
+            collapsed={!!collapsedPanels.layers}
+            onToggle={() => togglePanel('layers')}
+          >
+            <div className="layer-panel">
+              {editingMaster ? (
+                <>
+                  {editingMaster.elements.length === 0 && <p className="muted">要素なし</p>}
+                  {[...editingMaster.elements].reverse().map((el) => {
+                    const active = msel === el.id
+                    return (
+                      <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => setMsel(el.id)}>
+                        <span className="layer-name">{layerName(el)}</span>
+                        <span className="layer-btns">
+                          <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveMasterLayerFor(el.id, 1) }}>↑</button>
+                          <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveMasterLayerFor(el.id, -1) }}>↓</button>
+                        </span>
+                      </div>
+                    )
+                  })}
+                </>
+              ) : (
+                <>
+                  {project.pages[layerPage].elements.length === 0 && <p className="muted">要素なし</p>}
+                  {[...project.pages[layerPage].elements].reverse().map((el) => {
+                    const active = sel?.page === layerPage && sel?.id === el.id
+                    return (
+                      <div key={el.id} className={active ? 'layer-row active' : 'layer-row'} onClick={() => { setPageIdx(layerPage); setSel({ page: layerPage, id: el.id }) }}>
+                        <span className="layer-name">{layerName(el)}</span>
+                        <span className="layer-btns">
+                          <button title="前面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, 1) }}>↑</button>
+                          <button title="背面へ" onClick={(e) => { e.stopPropagation(); moveLayerFor(layerPage, el.id, -1) }}>↓</button>
+                        </span>
+                      </div>
+                    )
+                  })}
+                </>
+              )}
+            </div>
+          </DockSection>
         </aside>
       </div>
 
@@ -1232,8 +1280,8 @@ function Editor({ initial, onClose }: { initial: Project; onClose: () => void })
         <div className="thumbs">
           {project.pages.map((pg, i) => (
             <div key={pg.id} className={i === pageIdx ? 'thumb active' : 'thumb'} onClick={() => { setPageIdx(i); setSel(null); setMaskEditId(null) }}>
-              <Thumb elements={resolvePageElements(pg, masters, i)} settings={s} />
-              <span className="thumb-num">{i + 1}</span>
+              <Thumb elements={resolvePageElements(pg, masters, i, project.pages.length)} settings={s} />
+              <span className="thumb-num">{pageLabel(i, project.pages.length)}</span>
               {i === pageIdx && (
                 <span className="thumb-actions">
                   <button title="複製" onClick={(e) => { e.stopPropagation(); duplicatePage(i) }}><Icon d={I.copy} size={13} /></button>
@@ -1605,6 +1653,128 @@ function PageCanvas({ page, pageIdx, settings, pxPerMm, sel, showBleed, showMarg
   )
 }
 
+// ================= Dock section =================
+function DockSection({ title, collapsed, onToggle, children }: {
+  title: string
+  collapsed: boolean
+  onToggle: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <section className="dock-section">
+      <button type="button" className="dock-head" onClick={onToggle} aria-expanded={!collapsed}>
+        <span className="dock-title">{title}</span>
+        <span className={collapsed ? 'dock-caret closed' : 'dock-caret'}><Icon d={I.chevD} size={12} /></span>
+      </button>
+      {!collapsed && <div className="dock-body">{children}</div>}
+    </section>
+  )
+}
+
+// ================= Control bar properties (contextual, Illustrator-style) =================
+function ControlProps({ el, onChange, onLive }: {
+  el: El
+  onChange: (patch: Partial<El>) => void
+  onLive: (patch: Partial<El>) => void
+}) {
+  const num = (label: string, key: 'x' | 'y' | 'w' | 'h' | 'rotation', step = 0.5) => (
+    <label className="ctx-field"><span>{label}</span>
+      <input type="number" step={step} value={el[key]} onChange={(e) => onLive({ [key]: Number(e.target.value) || 0 })} onBlur={(e) => onChange({ [key]: Number(e.target.value) || 0 })} />
+    </label>
+  )
+  return (
+    <div className="ctx-props">
+      <span className="ctx-type">{EL_TYPE_LABEL[el.type]}</span>
+      <div className="ctx-group">
+        {num('X', 'x')}{num('Y', 'y')}{num('W', 'w')}{el.type !== 'line' && num('H', 'h')}{num('回転', 'rotation', 1)}
+      </div>
+      {(el.type === 'text' || el.type === 'pagenum') && (
+        <div className="ctx-group">
+          <label className="ctx-field grow"><span>フォント</span>
+            <select value={el.fontFamily ?? 'sans'} onChange={(e) => onChange({ fontFamily: e.target.value })}>
+              {FONT_OPTIONS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+            </select>
+          </label>
+          <label className="ctx-field"><span>pt</span>
+            <input type="number" min={5} max={120} value={el.fontSizePt ?? 14} onChange={(e) => onChange({ fontSizePt: Number(e.target.value) || 14 })} />
+          </label>
+          <button type="button" title="太字" className={el.bold ? 'ctx-toggle on' : 'ctx-toggle'} onClick={() => onChange({ bold: !el.bold })}>B</button>
+          <label className="ctx-field color"><span>色</span>
+            <input type="color" value={el.color ?? '#222222'} onChange={(e) => onChange({ color: e.target.value })} />
+          </label>
+          <label className="ctx-field"><span>文字間</span>
+            <input type="number" min={-100} max={1000} step={10} value={el.tracking ?? 0} onChange={(e) => onLive({ tracking: Number(e.target.value) || 0 })} onBlur={(e) => onChange({ tracking: Number(e.target.value) || 0 })} />
+          </label>
+          <label className="ctx-field"><span>行間</span>
+            <input type="number" min={0.8} max={3} step={0.05} value={el.lineHeight ?? DEFAULT_LINE_HEIGHT} onChange={(e) => onLive({ lineHeight: Number(e.target.value) || DEFAULT_LINE_HEIGHT })} onBlur={(e) => onChange({ lineHeight: Number(e.target.value) || DEFAULT_LINE_HEIGHT })} />
+          </label>
+        </div>
+      )}
+      {el.type === 'text' && (
+        <div className="ctx-group">
+          <label className="ctx-field grow"><span>変形</span>
+            <select
+              value={el.warp?.kind ?? ''}
+              onChange={(e) => {
+                const kind = e.target.value
+                onChange({ warp: kind ? { kind: kind as NonNullable<El['warp']>['kind'], strength: el.warp?.strength ?? 50 } : undefined })
+              }}
+            >
+              <option value="">なし</option>
+              <option value="arch-up">アーチ（上）</option>
+              <option value="arch-down">アーチ（下）</option>
+              <option value="wave">波</option>
+              <option value="circle">円周</option>
+            </select>
+          </label>
+          {el.warp && (
+            <label className="ctx-field range"><span>強さ</span>
+              <input
+                type="range" min={0} max={100} step={1} value={el.warp.strength}
+                onChange={(e) => onLive({ warp: { ...el.warp!, strength: Number(e.target.value) } })}
+                onMouseUp={(e) => onChange({ warp: { ...el.warp!, strength: Number((e.target as HTMLInputElement).value) } })}
+              />
+            </label>
+          )}
+        </div>
+      )}
+      {el.type === 'image' && (
+        <div className="ctx-group">
+          <label className="ctx-field grow"><span>マスク</span>
+            <select
+              value={el.mask?.shape ?? ''}
+              onChange={(e) => {
+                const shape = e.target.value
+                onChange({ mask: shape ? { shape: shape as NonNullable<El['mask']>['shape'], radiusMm: el.mask?.radiusMm ?? 5 } : undefined })
+              }}
+            >
+              <option value="">なし</option>
+              <option value="circle">円</option>
+              <option value="ellipse">楕円</option>
+              <option value="rounded">角丸</option>
+              <option value="star">星</option>
+            </select>
+          </label>
+        </div>
+      )}
+      {(el.type === 'rect' || el.type === 'ellipse') && (
+        <div className="ctx-group">
+          <label className="ctx-field color"><span>塗り</span>
+            <input type="color" value={el.fill ?? '#dbe7ff'} onChange={(e) => onChange({ fill: e.target.value })} />
+          </label>
+        </div>
+      )}
+      {el.type === 'line' && (
+        <div className="ctx-group">
+          <label className="ctx-field color"><span>色</span>
+            <input type="color" value={el.stroke ?? '#222222'} onChange={(e) => onChange({ stroke: e.target.value })} />
+          </label>
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ================= Element panel =================
 function ElPanel({ el, onChange, onLive, onLayer, onDuplicate, onDelete, onAlign, maskEditing = false, onToggleMaskEdit }: {
   el: El
@@ -1803,7 +1973,7 @@ function CoverPreview({ project, spine, onClose }: { project: Project; spine: nu
     ...p,
     label: labels[p.face],
     w: p.face === 'spine' ? spine : s.widthMm,
-    els: p.pageIndex === null ? null : resolvePageElements(project.pages[p.pageIndex], masters, p.pageIndex),
+    els: p.pageIndex === null ? null : resolvePageElements(project.pages[p.pageIndex], masters, p.pageIndex, project.pages.length),
   }))
   return (
     <div className="overlay" onClick={onClose}>

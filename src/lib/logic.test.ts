@@ -19,6 +19,8 @@ import {
   rulerStepMm,
   rulerTicks,
   viewerSpreads,
+  pageLabel,
+  pageNumText,
   normalizeProject,
   masterById,
   resolvePageElements,
@@ -255,6 +257,55 @@ const master = (patch: Partial<MasterPage> = {}): MasterPage => ({
     { id: 'me2', type: 'pagenum', x: 190, y: 280, w: 10, h: 8, rotation: 0, fontSizePt: 10 },
   ],
   ...patch,
+})
+
+describe('page labels (§3.13)', () => {
+  it('first page is 表紙, last is 裏表紙, body pages are numbered without them', () => {
+    const labels = Array.from({ length: 12 }, (_, i) => pageLabel(i, 12))
+    expect(labels).toEqual(['表紙', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '裏表紙'])
+  })
+  it('tiny books: 1 page is just the cover, 2 pages are cover + back cover', () => {
+    expect(pageLabel(0, 1)).toBe('表紙')
+    expect(pageLabel(0, 2)).toBe('表紙')
+    expect(pageLabel(1, 2)).toBe('裏表紙')
+    expect(pageLabel(1, 3)).toBe('1')
+  })
+  it('page numbers are hidden on cover and back cover and match body labels', () => {
+    expect(pageNumText(0, 12)).toBeNull()
+    expect(pageNumText(11, 12)).toBeNull()
+    expect(pageNumText(1, 12)).toBe('1')
+    expect(pageNumText(10, 12)).toBe('10')
+    expect(pageNumText(0, 1)).toBeNull()
+    expect(pageNumText(0, 2)).toBeNull()
+    expect(pageNumText(1, 2)).toBeNull()
+  })
+  it('resolvePageElements with totalPages drops the master page number on cover/back cover', () => {
+    const page: Page = { id: 'pg', masterId: 'm1', elements: [] }
+    const cover = resolvePageElements(page, [master()], 0, 12)
+    expect(cover.map((e) => e.id)).toEqual(['me1']) // header stays, page number gone
+    const back = resolvePageElements(page, [master()], 11, 12)
+    expect(back.map((e) => e.id)).toEqual(['me1'])
+  })
+  it('resolvePageElements with totalPages numbers body pages without cover/back cover', () => {
+    const page: Page = { id: 'pg', masterId: 'm1', elements: [] }
+    expect(resolvePageElements(page, [master()], 1, 12)[1].text).toBe('1')
+    expect(resolvePageElements(page, [master()], 5, 12)[1].text).toBe('5')
+    expect(resolvePageElements(page, [master()], 10, 12)[1].text).toBe('10')
+  })
+  it('buildViewerHtml labels positions with cover / body / back cover', () => {
+    const html = buildViewerHtml({
+      title: 'ラベル',
+      widthMm: 210,
+      heightMm: 297,
+      bindingSide: 'left',
+      pages: Array.from({ length: 12 }, () => [] as El[]),
+    })
+    expect(html).toContain('"表紙"')
+    expect(html).toContain('"1 - 2 ページ"')
+    expect(html).toContain('"9 - 10 ページ"')
+    expect(html).toContain('"裏表紙"')
+    expect(html).toContain('12ページ') // header total stays the raw page count
+  })
 })
 
 describe('master pages', () => {

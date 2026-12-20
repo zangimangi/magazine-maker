@@ -219,6 +219,7 @@ export function spreadIndices(current: number, total: number): number[] {
 
 /** All spreads of a book in reading order: [[0], [1,2], [3,4], ...]. Used by the web viewer. */
 export function viewerSpreads(total: number): number[][] {
+
   const spreads: number[][] = []
   if (total <= 0) return spreads
   spreads.push([0])
@@ -226,6 +227,32 @@ export function viewerSpreads(total: number): number[][] {
     spreads.push(i + 1 < total ? [i, i + 1] : [i])
   }
   return spreads
+}
+
+// ---- page labels (§3.13: cover / body / back cover) ----
+
+/**
+ * Display label for a page: the first page is the cover (表紙), the last page
+ * is the back cover (裏表紙), and body pages are numbered in a sequence that
+ * excludes both (12 pages -> 表紙 / 1..10 / 裏表紙). Display only: the data
+ * order and the total page count never change.
+ */
+export function pageLabel(pageIndex: number, total: number): string {
+  if (total <= 0 || pageIndex < 0) return String(pageIndex + 1)
+  if (pageIndex === 0) return '表紙'
+  if (pageIndex === total - 1) return '裏表紙'
+  return String(pageIndex)
+}
+
+/**
+ * Text of an automatic page number on a page, or null when page numbers are
+ * not shown there: the cover and the back cover carry no page number, and
+ * body numbering matches pageLabel (page index 1 is body page "1").
+ */
+export function pageNumText(pageIndex: number, total: number): string | null {
+  if (total <= 0 || pageIndex < 0) return String(pageIndex + 1)
+  if (pageIndex === 0 || pageIndex === total - 1) return null
+  return String(pageIndex)
 }
 
 // ---- Adobe-style operation helpers ----
@@ -291,17 +318,24 @@ export function masterById(masters: MasterPage[] | undefined, id: string | null 
 
 /**
  * Elements actually shown on a page: the applied master's elements first
- * (locked, with page-number placeholders replaced by the 1-based page number),
+ * (locked, with page-number placeholders replaced by the page's number),
  * then the page's own elements. Returns fresh objects; inputs are not mutated.
+ *
+ * When `totalPages` is given, §3.13 applies: master page-number placeholders
+ * are dropped on the cover and the back cover, and body pages are numbered
+ * without them (see pageNumText). Without it, the legacy 1-based numbering
+ * (String(pageIndex + 1)) is used.
  */
-export function resolvePageElements(page: Page, masters: MasterPage[] | undefined, pageIndex: number): El[] {
+export function resolvePageElements(page: Page, masters: MasterPage[] | undefined, pageIndex: number, totalPages?: number): El[] {
   const master = masterById(masters, page.masterId)
+  const numText = totalPages === undefined ? String(pageIndex + 1) : pageNumText(pageIndex, totalPages)
   const base: El[] = master
-    ? master.elements.map((e) => ({
-        ...e,
-        locked: true,
-        ...(e.type === 'pagenum' ? { text: String(pageIndex + 1) } : {}),
-      }))
+    ? master.elements.flatMap((e) => {
+        if (e.type === 'pagenum') {
+          return numText === null ? [] : [{ ...e, locked: true, text: numText }]
+        }
+        return [{ ...e, locked: true }]
+      })
     : []
   return [...base, ...page.elements.map((e) => ({ ...e }))]
 }
@@ -487,6 +521,12 @@ export function buildViewerHtml(input: ViewerInput): string {
     })
     .join('\n')
   const title = escapeHtml(input.title)
+  // §3.13: position labels use the cover / body / back-cover naming.
+  const viewLabels = spreads.map((sp) => {
+    const ls = sp.map((i) => pageLabel(i, input.pages.length))
+    if (ls.length === 2) return ls.every((l) => /^\d+$/.test(l)) ? `${ls[0]} - ${ls[1]} ページ` : ls.join(' - ')
+    return /^\d+$/.test(ls[0]) ? `${ls[0]} ページ` : ls[0]
+  })
   return `<!doctype html>
 <html lang="ja">
 <head>
@@ -527,15 +567,14 @@ ${bindingSide === 'right'
 <script>
 var views = document.querySelectorAll('.view');
 var idx = 0;
-var labels = ${JSON.stringify(spreads.map((sp) => sp.map((i) => i + 1)))};
+var labels = ${JSON.stringify(viewLabels)};
 var prevBtn = document.getElementById('prevBtn');
 var nextBtn = document.getElementById('nextBtn');
 var pos = document.getElementById('pos');
 function show(i) {
   idx = Math.max(0, Math.min(views.length - 1, i));
   views.forEach(function (v, j) { v.classList.toggle('active', j === idx); });
-  var pages = labels[idx];
-  pos.textContent = pages.length === 2 ? pages[0] + ' - ' + pages[1] + ' ページ' : pages[0] + ' ページ';
+  pos.textContent = labels[idx];
   prevBtn.disabled = idx === 0;
   nextBtn.disabled = idx === views.length - 1;
 }
